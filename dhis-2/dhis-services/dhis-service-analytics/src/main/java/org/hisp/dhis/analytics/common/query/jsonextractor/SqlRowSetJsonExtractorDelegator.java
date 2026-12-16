@@ -122,6 +122,8 @@ public class SqlRowSetJsonExtractorDelegator extends SqlRowSetDelegator {
     if (memoisedEnrollments == null || !Objects.equals(memoisedJson, json)) {
       memoisedEnrollments = parseEnrollmentsFromJson(json);
       memoisedJson = json;
+      selectedEnrollments.clear();
+      selectedEvents.clear();
     }
 
     return memoisedEnrollments;
@@ -144,6 +146,14 @@ public class SqlRowSetJsonExtractorDelegator extends SqlRowSetDelegator {
   private String memoisedJson;
 
   private List<JsonEnrollment> memoisedEnrollments;
+
+  private record EnrollmentSelection(String programUid, int offset) {}
+
+  private record EventSelection(EnrollmentSelection enrollment, String stageUid, int offset) {}
+
+  private final Map<EnrollmentSelection, Optional<JsonEnrollment>> selectedEnrollments =
+      new HashMap<>();
+  private final Map<EventSelection, Optional<JsonEvent>> selectedEvents = new HashMap<>();
 
   public SqlRowSetJsonExtractorDelegator(
       SqlRowSet sqlRowSet, List<DimensionIdentifier<DimensionParam>> dimensionIdentifiers) {
@@ -203,23 +213,41 @@ public class SqlRowSetJsonExtractorDelegator extends SqlRowSetDelegator {
 
   private Object getObjectForEvents(
       List<JsonEnrollment> enrollments, DimensionIdentifier<DimensionParam> dimensionIdentifier) {
-    return getJsonEnrollment(enrollments, dimensionIdentifier)
-        .map(jEnr -> getJsonEvent(dimensionIdentifier, jEnr))
+    return selectEvent(enrollments, dimensionIdentifier)
         .map(jEvt -> getEventExtractor(dimensionIdentifier.getDimension()).apply(jEvt))
         .orElse(null);
   }
 
-  private static Optional<JsonEnrollment> getJsonEnrollment(
-      List<JsonEnrollment> enrollments, DimensionIdentifier<DimensionParam> dimensionIdentifier) {
-    return getItemBasedOnOffset(
-        enrollments.stream()
-            // gets only enrollments whose program is the same as specified in the dimension
-            .filter(
-                jEnr ->
-                    jEnr.getProgramUid()
-                        .equals(dimensionIdentifier.getProgram().getElement().getUid())),
-        ENR_ENROLLMENT_DATE_COMPARATOR,
+  private static EnrollmentSelection enrollmentSelection(
+      DimensionIdentifier<DimensionParam> dimensionIdentifier) {
+    return new EnrollmentSelection(
+        dimensionIdentifier.getProgram().getElement().getUid(),
         dimensionIdentifier.getProgram().getOffsetWithDefault());
+  }
+
+  private Optional<JsonEnrollment> getJsonEnrollment(
+      List<JsonEnrollment> enrollments, DimensionIdentifier<DimensionParam> dimensionIdentifier) {
+    return selectedEnrollments.computeIfAbsent(
+        enrollmentSelection(dimensionIdentifier),
+        key ->
+            getItemBasedOnOffset(
+                enrollments.stream().filter(jEnr -> jEnr.getProgramUid().equals(key.programUid())),
+                ENR_ENROLLMENT_DATE_COMPARATOR,
+                key.offset()));
+  }
+
+  private Optional<JsonEvent> selectEvent(
+      List<JsonEnrollment> enrollments, DimensionIdentifier<DimensionParam> dimensionIdentifier) {
+    EventSelection key =
+        new EventSelection(
+            enrollmentSelection(dimensionIdentifier),
+            dimensionIdentifier.getProgramStage().getElement().getUid(),
+            dimensionIdentifier.getProgramStage().getOffsetWithDefault());
+    return selectedEvents.computeIfAbsent(
+        key,
+        ignored ->
+            getJsonEnrollment(enrollments, dimensionIdentifier)
+                .map(jEnr -> getJsonEvent(dimensionIdentifier, jEnr)));
   }
 
   private Object getObjectForEnrollments(
@@ -354,10 +382,7 @@ public class SqlRowSetJsonExtractorDelegator extends SqlRowSetDelegator {
       return Collections.emptyMap();
     }
 
-    JsonEvent event =
-        getJsonEnrollment(getEnrollments(), dimensionIdentifier)
-            .map(jEnr -> getJsonEvent(dimensionIdentifier, jEnr))
-            .orElse(null);
+    JsonEvent event = selectEvent(getEnrollments(), dimensionIdentifier).orElse(null);
 
     Map<String, Object> rowContextItem = new HashMap<>();
 
