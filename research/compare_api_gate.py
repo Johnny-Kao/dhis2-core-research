@@ -13,7 +13,12 @@ def load(variant):
         data[name]=(int(rows),int(cols),float(median),float(p95),checksum)
     return data
 base=load("baseline")
-for candidate,prefix,sizes in [("f2","grid",[10,100,1000]),("f3","pi",[1,5,10])]:
+families = [("f2","grid",[10,100,1000]),("f3","pi",[1,5,10])]
+selected = set(sys.argv[2:]) or {"f2", "f3"}
+assert selected <= {"f2", "f3"}, selected
+for candidate,prefix,sizes in families:
+    if candidate not in selected:
+        continue
     result=load(candidate)
     expected={f"{prefix}-{size}" for size in sizes}
     assert set(result)==expected,(candidate,result.keys())

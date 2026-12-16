@@ -109,7 +109,10 @@ class AnalyticsApiRuntimeBenchmarkTest extends AnalyticsApiTest {
       } else {
         for (int count : new int[] {1, 5, 10}) {
           String ids = String.join(",", created.subList(0, count));
-          var params = piParams(ids, "ouname,enrollmentdate,", "enrollmentdate,ouname");
+          // Use the ordering that passed the baseline diagnostic (25/25 requests).
+          // Include enrollment identity and keep exact ordered-response comparison.
+          var params = piParams(ids, "pi,ouname,enrollmentdate,created,lastupdated,",
+              "enrollmentdate,ouname,created,lastupdated");
           measure("pi-" + count, () -> actions.get(PROGRAM, JSON, JSON, params));
         }
       }

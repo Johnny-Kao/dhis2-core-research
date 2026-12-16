@@ -4,7 +4,7 @@ on:
     inputs:
       scope:
         type: choice
-        options: [all, contracts, http, diagnose]
+        options: [all, contracts, http, http-f2, http-f3, diagnose]
         default: all
 permissions:
   contents: read
@@ -60,7 +60,7 @@ jobs:
           name: contracts-${{ matrix.variant }}
           path: dhis-2/dhis-services/dhis-service-analytics/target/surefire-reports/TEST-*.xml
   http:
-    if: inputs.scope == 'all' || inputs.scope == 'http' || inputs.scope == 'diagnose'
+    if: inputs.scope == 'all' || inputs.scope == 'http' || inputs.scope == 'http-f2' || inputs.scope == 'http-f3' || inputs.scope == 'diagnose'
     name: Same-runner HTTP comparison and upstream API regressions
     runs-on: ubuntu-latest
     timeout-minutes: 180
@@ -99,7 +99,11 @@ jobs:
           export DHIS2_E2E_TEST_DUMP_PATH="$RUNNER_TEMP/sierra-leone"
           out="$GITHUB_WORKSPACE/api-results"
           variants=(baseline f2 f3)
-          if [ "$GATE_SCOPE" = diagnose ]; then variants=(baseline); fi
+          case "$GATE_SCOPE" in
+            diagnose) variants=(baseline) ;;
+            http-f2) variants=(baseline f2) ;;
+            http-f3) variants=(baseline f3) ;;
+          esac
           for variant in "${variants[@]}"; do
             case "$variant" in
               baseline) ref=e8689f5e90165ceaa3823f0cfa3d9ec6af062365
@@ -111,6 +115,11 @@ jobs:
             esac
             if [ "$GATE_SCOPE" = diagnose ]; then
               tests='AnalyticsApiRuntimeBenchmarkTest#programIndicatorQueries -Dresearch.pi.diagnose=true'
+            elif [ "$variant" = baseline ]; then
+              case "$GATE_SCOPE" in
+                http-f2) tests='AnalyticsApiRuntimeBenchmarkTest#trackedEntityGrid' ;;
+                http-f3) tests='AnalyticsApiRuntimeBenchmarkTest#programIndicatorQueries' ;;
+              esac
             fi
             path="$RUNNER_TEMP/api-$variant"
             git worktree add --detach "$path" "$ref"
@@ -135,9 +144,12 @@ jobs:
             git worktree remove --force "$path"
             docker image rm "$DHIS2_IMAGE"
           done
-          if [ "$GATE_SCOPE" != diagnose ]; then
-            python3 research/compare_api_gate.py "$out" | tee "$out/comparison.txt"
-          fi
+          case "$GATE_SCOPE" in
+            diagnose) ;;
+            http-f2) python3 research/compare_api_gate.py "$out" f2 | tee "$out/comparison.txt" ;;
+            http-f3) python3 research/compare_api_gate.py "$out" f3 | tee "$out/comparison.txt" ;;
+            *) python3 research/compare_api_gate.py "$out" | tee "$out/comparison.txt" ;;
+          esac
       - uses: actions/upload-artifact@v7
         if: always()
         with:
