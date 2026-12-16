@@ -1,0 +1,63 @@
+name: Analytics export B G2 existing lifecycle contracts
+on:
+  push:
+    branches: [research/analytics-export-b]
+    paths:
+      - '.github/workflows/analytics-export-b-contracts.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      BASE_SHA: 716a10a773d8d90d30ce6561455b4010b43718b5
+      MAVEN_OPTS: -Daether.connector.http.retryHandler.count=5 -Daether.connector.http.retryHandler.interval=10000
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: dhis2/dhis2-core
+          ref: 716a10a773d8d90d30ce6561455b4010b43718b5
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: source/**/pom.xml
+      - name: Apply exact candidate
+        run: |
+          test "$(git -C source rev-parse HEAD)" = "$BASE_SHA"
+          mkdir -p evidence
+          python3 research/analytics-export-b-apply.py
+          git -C source diff --check
+          git -C source diff > evidence/candidate.diff
+      - name: Run upstream analytics lifecycle and database routing tests
+        run: |
+          set -euo pipefail
+          mvn -B -ntp -T 2C -f source/dhis-2/pom.xml -pl dhis-services/dhis-service-analytics -am -Dtest=AnalyticsTableServiceTest,DefaultAnalyticsTableGeneratorTest,JdbcAnalyticsTableManagerTest,JdbcAnalyticsTableManagerDorisTest,JdbcAnalyticsTableManagerClickHouseTest,ContinuousAnalyticsTableJobTest -Dsurefire.failIfNoSpecifiedTests=false test | tee evidence/contracts.log
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          names = ("AnalyticsTableServiceTest", "DefaultAnalyticsTableGeneratorTest", "JdbcAnalyticsTableManagerTest", "JdbcAnalyticsTableManagerDorisTest", "JdbcAnalyticsTableManagerClickHouseTest", "ContinuousAnalyticsTableJobTest")
+          reports = list(Path("source").glob("**/surefire-reports/TEST-*.xml"))
+          for name in names:
+              selected = [p for p in reports if p.name.endswith("." + name + ".xml")]
+              assert len(selected) == 1, (name, selected)
+              suite = ET.parse(selected[0]).getroot()
+              print(name, {k: suite.attrib.get(k) for k in ("tests", "failures", "errors", "skipped")})
+              assert int(suite.attrib["tests"]) > int(suite.attrib.get("skipped", "0"))
+              assert int(suite.attrib["failures"]) == int(suite.attrib["errors"]) == 0
+              Path("evidence", selected[0].name).write_bytes(selected[0].read_bytes())
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: g2-upstream-contract-evidence
+          path: evidence
+          retention-days: 7
