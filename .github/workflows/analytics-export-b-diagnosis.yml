@@ -1,0 +1,62 @@
+name: Analytics export B G2 exact differential diagnosis
+on:
+  push:
+    branches: [research/analytics-export-b]
+    paths:
+      - '.github/workflows/analytics-export-b-diagnosis.yml'
+      - 'research/analytics-export-b-diagnosis.sh'
+      - 'research/analytics-export-b-diagnose.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validation:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {engine: postgres, round: control, order: 'baseline baseline2', runner: ubuntu-latest}
+          - {engine: postgres, round: candidate, order: 'baseline candidate', runner: ubuntu-latest}
+          - {engine: doris, round: retry, order: candidate, runner: ubuntu-22.04}
+    env:
+      BASE_SHA: 716a10a773d8d90d30ce6561455b4010b43718b5
+      MAVEN_OPTS: -Daether.connector.http.retryHandler.count=5 -Daether.connector.http.retryHandler.interval=10000
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: dhis2/dhis2-core
+          ref: 716a10a773d8d90d30ce6561455b4010b43718b5
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: source/**/pom.xml
+      - uses: actions/cache@v6
+        with:
+          path: ${{runner.temp}}/sierra-leone
+          key: research-analytics-sierra-leone-2.39.6
+      - name: Free disk space as in upstream Doris workflow
+        if: matrix.engine == 'doris'
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+      - name: Diagnose exact export or retry Doris
+        env:
+          ENGINE: ${{ matrix.engine }}
+          ROUND: ${{ matrix.round }}
+          RUN_ORDER: ${{ matrix.order }}
+          CONTROL_PAIR: ${{ matrix.order }}
+        run: bash research/analytics-export-b-diagnosis.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: g2-diagnosis-${{ matrix.engine }}-${{ matrix.round }}
+          path: evidence
+          retention-days: 7
