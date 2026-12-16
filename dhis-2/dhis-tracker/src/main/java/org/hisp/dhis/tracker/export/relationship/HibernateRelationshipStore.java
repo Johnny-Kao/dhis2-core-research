@@ -207,6 +207,28 @@ class HibernateRelationshipStore extends SoftDeleteHibernateObjectStore<Relation
             .setParameter("trackedEntity", trackedEntity.getValue()));
   }
 
+  public List<RelationshipItem> getRelationshipItemsByTrackedEntities(
+      List<UID> trackedEntities, boolean includeDeleted) {
+    if (trackedEntities.isEmpty()) {
+      return List.of();
+    }
+    @Language("hql")
+    String hql =
+        """
+        select ri from RelationshipItem ri
+        join ri.relationship r
+        join r.relationshipType rt
+        where (r.from = ri or rt.bidirectional = true)
+        and ri.trackedEntity.uid in (:trackedEntities)
+        """;
+    if (!includeDeleted) {
+      hql += "and r.deleted = false";
+    }
+    return resultList(
+        getQuery(hql, RelationshipItem.class)
+            .setParameter("trackedEntities", trackedEntities.stream().map(UID::getValue).toList()));
+  }
+
   public List<RelationshipItem> getRelationshipItemsByEnrollment(
       UID enrollment, boolean includeDeleted) {
     @Language("hql")

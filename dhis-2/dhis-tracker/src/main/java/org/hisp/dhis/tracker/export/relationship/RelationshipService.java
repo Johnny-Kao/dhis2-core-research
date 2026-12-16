@@ -30,6 +30,7 @@
 package org.hisp.dhis.tracker.export.relationship;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import javax.annotation.Nonnull;
@@ -56,6 +57,11 @@ public interface RelationshipService {
       @Nonnull UID uid,
       @Nonnull RelationshipFields fields,
       boolean includeDeleted);
+
+  /** Find relationship items for each requested tracked entity, including empty results. */
+  @Nonnull
+  Map<UID, Set<RelationshipItem>> findTrackedEntityRelationshipItems(
+      @Nonnull Set<UID> uids, @Nonnull RelationshipFields fields, boolean includeDeleted);
 
   /** Find all relationships matching given params. */
   @Nonnull

@@ -33,15 +33,18 @@ import static org.hisp.dhis.test.utils.Assertions.assertContainsOnly;
 import static org.hisp.dhis.tracker.test.TrackerTestBase.createEnrollment;
 import static org.hisp.dhis.tracker.test.TrackerTestBase.createEvent;
 import static org.hisp.dhis.tracker.test.TrackerTestBase.createTrackedEntity;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.stream.Collectors;
 import org.hisp.dhis.common.AccessLevel;
 import org.hisp.dhis.common.CodeGenerator;
 import org.hisp.dhis.common.IdentifiableObjectManager;
+import org.hisp.dhis.common.UID;
 import org.hisp.dhis.feedback.BadRequestException;
 import org.hisp.dhis.feedback.ForbiddenException;
 import org.hisp.dhis.feedback.NotFoundException;
@@ -54,6 +57,7 @@ import org.hisp.dhis.relationship.RelationshipType;
 import org.hisp.dhis.security.acl.AccessStringHelper;
 import org.hisp.dhis.test.integration.PostgresIntegrationTestBase;
 import org.hisp.dhis.trackedentity.TrackedEntityType;
+import org.hisp.dhis.tracker.TrackerType;
 import org.hisp.dhis.tracker.acl.TrackedEntityProgramOwnerService;
 import org.hisp.dhis.tracker.model.Enrollment;
 import org.hisp.dhis.tracker.model.Relationship;
@@ -243,6 +247,34 @@ class RelationshipServiceTest extends PostgresIntegrationTestBase {
 
     assertContainsOnly(
         List.of(accessible.getUid()), relationships.stream().map(Relationship::getUid).toList());
+  }
+
+  @Test
+  void batchRelationshipItemsMatchesIndividualLookupsWithAccessRestrictions() {
+    Relationship accessible = relationship(teA, teB);
+    relationship(teA, inaccessibleTe, teToInaccessibleTeType);
+    Set<UID> uids = Set.of(teA.getUID(), teB.getUID(), inaccessibleTe.getUID());
+    RelationshipFields fields = RelationshipFields.none();
+
+    for (boolean includeDeleted : List.of(false, true)) {
+      var batch =
+          relationshipService.findTrackedEntityRelationshipItems(uids, fields, includeDeleted);
+      assertEquals(uids, batch.keySet());
+      for (UID uid : uids) {
+        var expected =
+            relationshipService.findRelationshipItems(
+                TrackerType.TRACKED_ENTITY, uid, fields, includeDeleted);
+        assertEquals(relationshipUids(expected), relationshipUids(batch.get(uid)));
+      }
+      assertEquals(Set.of(accessible.getUid()), relationshipUids(batch.get(teA.getUID())));
+    }
+    assertEquals(
+        java.util.Map.of(),
+        relationshipService.findTrackedEntityRelationshipItems(Set.of(), fields, false));
+  }
+
+  private Set<String> relationshipUids(Set<RelationshipItem> items) {
+    return items.stream().map(i -> i.getRelationship().getUid()).collect(Collectors.toSet());
   }
 
   @Test

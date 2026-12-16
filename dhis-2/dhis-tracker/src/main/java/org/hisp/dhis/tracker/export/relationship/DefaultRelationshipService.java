@@ -88,6 +88,31 @@ public class DefaultRelationshipService implements RelationshipService {
           case EVENT -> relationshipStore.getRelationshipItemsByEvent(uid, includeDeleted);
           case RELATIONSHIP -> throw new IllegalArgumentException("Unsupported type");
         };
+    return mapRelationshipItems(fields, relationshipItems);
+  }
+
+  @Nonnull
+  @Override
+  public Map<UID, Set<RelationshipItem>> findTrackedEntityRelationshipItems(
+      @Nonnull Set<UID> uids, @Nonnull RelationshipFields fields, boolean includeDeleted) {
+    Map<UID, Set<RelationshipItem>> results = new HashMap<>();
+    List<UID> requested = new ArrayList<>(uids);
+    // Bound the size of each IN predicate for unpaged exports.
+    int batchSize = 500;
+    for (int start = 0; start < requested.size(); start += batchSize) {
+      List<UID> batch = requested.subList(start, Math.min(start + batchSize, requested.size()));
+      Map<UID, List<RelationshipItem>> byUid =
+          relationshipStore.getRelationshipItemsByTrackedEntities(batch, includeDeleted).stream()
+              .collect(Collectors.groupingBy(ri -> ri.getTrackedEntity().getUID()));
+      for (UID uid : batch) {
+        results.put(uid, mapRelationshipItems(fields, byUid.getOrDefault(uid, List.of())));
+      }
+    }
+    return results;
+  }
+
+  private Set<RelationshipItem> mapRelationshipItems(
+      RelationshipFields fields, List<RelationshipItem> relationshipItems) {
     Set<RelationshipItem> result =
         relationshipItems.stream()
             .filter(

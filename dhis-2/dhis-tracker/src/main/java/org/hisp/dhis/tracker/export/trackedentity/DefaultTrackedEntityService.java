@@ -59,7 +59,6 @@ import org.hisp.dhis.trackedentity.TrackedEntityAttributeService;
 import org.hisp.dhis.trackedentity.TrackedEntityType;
 import org.hisp.dhis.tracker.Page;
 import org.hisp.dhis.tracker.PageParams;
-import org.hisp.dhis.tracker.TrackerType;
 import org.hisp.dhis.tracker.audit.TrackedEntityAuditService;
 import org.hisp.dhis.tracker.export.FileResourceStream;
 import org.hisp.dhis.tracker.export.OperationsParamsValidator;
@@ -258,14 +257,14 @@ class DefaultTrackedEntityService implements TrackedEntityService {
 
     List<TrackedEntity> result =
         this.trackedEntityAggregate.find(trackedEntities, operationParams.getFields(), queryParams);
-    for (TrackedEntity trackedEntity : result) {
-      if (operationParams.getFields().isIncludesRelationships()) {
-        trackedEntity.setRelationshipItems(
-            relationshipService.findRelationshipItems(
-                TrackerType.TRACKED_ENTITY,
-                trackedEntity.getUID(),
-                operationParams.getFields().getRelationshipFields(),
-                queryParams.isIncludeDeleted()));
+    if (operationParams.getFields().isIncludesRelationships() && !result.isEmpty()) {
+      var relationshipItems =
+          relationshipService.findTrackedEntityRelationshipItems(
+              result.stream().map(TrackedEntity::getUID).collect(Collectors.toSet()),
+              operationParams.getFields().getRelationshipFields(),
+              queryParams.isIncludeDeleted());
+      for (TrackedEntity trackedEntity : result) {
+        trackedEntity.setRelationshipItems(relationshipItems.get(trackedEntity.getUID()));
       }
     }
     if (operationParams.getFields().isIncludesAttributes()) {
