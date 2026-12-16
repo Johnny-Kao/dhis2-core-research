@@ -1,0 +1,84 @@
+name: Analytics export B G2 PostgreSQL integration
+on:
+  push:
+    branches: [research/analytics-export-b]
+    paths:
+      - '.github/workflows/analytics-export-b-g2.yml'
+      - 'research/analytics-export-b-apply.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      BASE_SHA: 716a10a773d8d90d30ce6561455b4010b43718b5
+      MAVEN_OPTS: -Daether.connector.http.retryHandler.count=5 -Daether.connector.http.retryHandler.interval=10000
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: dhis2/dhis2-core
+          ref: 716a10a773d8d90d30ce6561455b4010b43718b5
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: source/**/pom.xml
+      - uses: actions/cache@v6
+        with:
+          path: ${{runner.temp}}/sierra-leone
+          key: research-analytics-sierra-leone-2.39.6
+      - name: Prepare exact upstream and public fixture
+        run: |
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = "$BASE_SHA"
+          mkdir -p "$RUNNER_TEMP/sierra-leone" evidence
+          dump="$RUNNER_TEMP/sierra-leone/dhis2-db-sierra-leone.sql.gz"
+          if [ ! -s "$dump" ]; then
+            curl --fail --location --retry 4 --output "$dump.part" https://databases.dhis2.org/sierra-leone/2.39.6/analytics_be/dhis2-db-sierra-leone.sql.gz
+            mv "$dump.part" "$dump"
+          fi
+          gzip -t "$dump"
+          sha256sum "$dump" | tee evidence/fixture.sha256
+          git -C source rev-parse HEAD > evidence/source.sha
+          python3 research/analytics-export-b-apply.py
+          git -C source diff --check
+          git -C source diff > evidence/candidate.diff
+      - name: Build candidate server
+        run: |
+          set -euo pipefail
+          mvn -B -ntp -T 2C -f source/dhis-2/pom.xml -Pembedded -pl dhis-web-server -am -DskipTests -Dmaven.test.skip=true package | tee evidence/build.log
+          mvn -B -ntp -f source/docker/image/pom.xml antrun:run@prepare jib:dockerBuild -Djib.to.image=dhis2-research:export-b-g2
+      - name: Full PostgreSQL analytics E2E with production Java candidate
+        run: |
+          set -euo pipefail
+          export EVIDENCE="$GITHUB_WORKSPACE/evidence"
+          export SERVER_LOG="$EVIDENCE/server.log"
+          export DHIS2_E2E_TEST_DUMP_PATH="$RUNNER_TEMP/sierra-leone"
+          export DHIS2_IMAGE=dhis2-research:export-b-g2
+          export COMPOSE_PROJECT_NAME=research-export-b-g2
+          cd source/dhis-2/dhis-test-e2e
+          compose=(docker compose -f docker-compose.yml -f docker-compose.e2e.yml -f docker-compose.e2e-analytics.yml)
+          cleanup() {
+            "${compose[@]}" logs --no-color web > "$SERVER_LOG" 2>&1 || true
+            "${compose[@]}" down --volumes --remove-orphans || true
+          }
+          trap cleanup EXIT
+          "${compose[@]}" up --remove-orphans --exit-code-from test | tee "$EVIDENCE/native-tests.log"
+          grep -E 'Tests run: [0-9]+, Failures: 0, Errors: 0' "$EVIDENCE/native-tests.log"
+          "${compose[@]}" logs --no-color web > "$SERVER_LOG"
+          grep -F 'combined' "$SERVER_LOG" | grep -F 'Populating table:' > "$EVIDENCE/combined-population.log"
+          test -s "$EVIDENCE/combined-population.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: analytics-export-b-g2-evidence
+          path: evidence
+          retention-days: 7
