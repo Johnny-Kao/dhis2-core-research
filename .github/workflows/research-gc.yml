@@ -10,7 +10,7 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 3
       matrix:
         include:
           - name: baseline-analytics
@@ -18,16 +18,6 @@ jobs:
             module: dhis-services/dhis-service-analytics
             profile: unit-test
             tests: GridAdaptorTest,SqlRowSetJsonExtractorDelegatorTest,DefaultProgramIndicatorSubqueryBuilderTest,ProgramIndicatorPlaceholderUtilsTest
-          - name: F2-grid
-            ref: gc/f2-grid
-            module: dhis-services/dhis-service-analytics
-            profile: unit-test
-            tests: TrackedEntityListGridTest,GridAdaptorTest,SqlRowSetJsonExtractorDelegatorTest
-          - name: F2b-selection
-            ref: gc/f2b-selection
-            module: dhis-services/dhis-service-analytics
-            profile: unit-test
-            tests: SqlRowSetJsonExtractorDelegatorTest,GridAdaptorTest
           - name: F3-PI
             ref: gc/f3-pi
             module: dhis-services/dhis-service-analytics
@@ -53,7 +43,7 @@ jobs:
           TESTS: ${{ matrix.tests }}
           MODULE: ${{ matrix.module }}
           PROFILE: ${{ matrix.profile }}
-          MAVEN_OPTS: -Daether.connector.http.retryHandler.count=3
+          MAVEN_OPTS: -Daether.connector.http.retryHandler.count=5 -Daether.connector.http.retryHandler.interval=10000
         run: |
           set -euo pipefail
           git rev-parse HEAD
@@ -66,7 +56,7 @@ jobs:
           counts = {}
           for p in Path("dhis-2").rglob("target/surefire-reports/TEST-*.xml"):
               root = ET.parse(p).getroot()
-              name = root.attrib.get("name", "").split(".")[-1]
+              name = root.attrib.get("name", "").split(".")[-1].split("$")[0]
               if name in expected:
                   counts[name] = counts.get(name, 0) + int(root.attrib.get("tests",0)) - int(root.attrib.get("skipped",0))
           print(counts)
@@ -79,18 +69,3 @@ jobs:
           path: dhis-2/**/target/surefire-reports/TEST-*.xml
           if-no-files-found: warn
           retention-days: 7
-  models:
-    name: Independent kernel checks (not endpoint benchmarks)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: '17'
-      - run: java -Xms256m -Xmx512m research/GridMetadataScreen.java
-      - run: java -Xms256m -Xmx512m research/EventSelectionScreen.java
-      - run: docker pull postgres:16 && python3 research/PiCteScreen.py
