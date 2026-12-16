@@ -1,0 +1,255 @@
+name: F3 Staging T3 and QC
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  STAGING_REPO: Johnny-Kao/dhis2-core
+  BASE_SHA: 716a10a773d8d90d30ce6561455b4010b43718b5
+  STAGING_SHA: 6dfb3975b4b1fccd142991aa26c37a3ff54807df
+  MAVEN_OPTS: -Daether.connector.http.retryHandler.count=5 -Daether.connector.http.retryHandler.interval=10000
+jobs:
+  build:
+    name: Exact source / build / unit regression (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, f3]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.STAGING_REPO }}
+          ref: ${{ matrix.variant == 'baseline' && env.BASE_SHA || env.STAGING_SHA }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: source/**/pom.xml
+      - name: Lock source identity
+        env:
+          EXPECTED: ${{ matrix.variant == 'baseline' && env.BASE_SHA || env.STAGING_SHA }}
+        run: |
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = "$EXPECTED"
+          mkdir -p evidence/sql
+          git -C source rev-parse HEAD > evidence/head.sha
+      - name: Project-native formatting
+        if: matrix.variant == 'f3'
+        run: mvn -B -ntp -T 2C -f source/dhis-2/pom.xml spotless:check
+      - name: Full analytics unit regression
+        run: |
+          set -euo pipefail
+          mvn -B -ntp -T 2C -f source/dhis-2/pom.xml -Punit-test -pl dhis-services/dhis-service-analytics -am test | tee evidence/unit.log
+          python3 - <<'PY'
+          import pathlib
+          import xml.etree.ElementTree as ET
+          root=pathlib.Path('source/dhis-2/dhis-services/dhis-service-analytics/target/surefire-reports')
+          counts=dict(tests=0, failures=0, errors=0, skipped=0)
+          for p in root.glob('TEST-*.xml'):
+              attrs=ET.parse(p).getroot().attrib
+              for k in counts: counts[k]+=int(attrs.get(k,0))
+          print('STAGING_UNIT_TOTAL',counts)
+          assert counts['tests'] > counts['skipped'] and counts['failures']==counts['errors']==0
+          PY
+      - name: Generate real PI SQL for controlled benchmark
+        run: |
+          set -euo pipefail
+          dest=source/dhis-2/dhis-services/dhis-service-analytics/src/test/java/org/hisp/dhis/analytics/event/data/programindicator/ProgramIndicatorRuntimeBenchmarkTest.java
+          cp research/ProgramIndicatorRuntimeBenchmarkTest.java "$dest"
+          mvn -B -ntp -T 2C -f source/dhis-2/pom.xml -Punit-test -pl dhis-services/dhis-service-analytics -am -Dtest=ProgramIndicatorRuntimeBenchmarkTest -Dsurefire.failIfNoSpecifiedTests=false "-Dbenchmark.sql.dir=$GITHUB_WORKSPACE/evidence/sql" test | tee evidence/sql.log
+          rm "$dest"
+          test "$(find evidence/sql -name 'pi-*.sql' | wc -l)" -eq 4
+      - name: Prove regression is RED on baseline
+        if: matrix.variant == 'baseline'
+        run: |
+          set -euo pipefail
+          git -C source fetch --depth=1 origin "$STAGING_SHA"
+          python3 research/staging_f3_red.py source "$STAGING_SHA"
+          set +e
+          mvn -B -ntp -T 2C -f source/dhis-2/pom.xml -Punit-test -pl dhis-services/dhis-service-analytics -am '-Dtest=DefaultProgramIndicatorSubqueryBuilderTest#addCte_shouldProcessPlaceholdersAndGenerateCorrectSqlWithJoins' -Dsurefire.failIfNoSpecifiedTests=false test | tee evidence/red.log
+          result=${PIPESTATUS[0]}
+          set -e
+          git -C source restore -- '**/DefaultProgramIndicatorSubqueryBuilderTest.java'
+          test "$result" -ne 0
+          python3 - <<'PY'
+          import pathlib
+          import xml.etree.ElementTree as ET
+          paths=list(pathlib.Path('source/dhis-2/dhis-services/dhis-service-analytics/target/surefire-reports').glob('TEST-*DefaultProgramIndicatorSubqueryBuilderTest.xml'))
+          assert len(paths)==1, paths
+          root=ET.parse(paths[0]).getroot()
+          assert root.get('tests')=='1' and root.get('failures')=='1' and root.get('errors')=='0', root.attrib
+          case=root.find('testcase')
+          assert case.get('name')=='addCte_shouldProcessPlaceholdersAndGenerateCorrectSqlWithJoins'
+          fail=case.find('failure')
+          assert fail is not None and 'expected: <false> but was: <true>' in fail.get('message','')
+          print('STAGING_RED PASS: intended unnecessary JOIN assertion fails on unchanged baseline')
+          PY
+      - name: Native server package
+        run: |
+          set -euo pipefail
+          test -z "$(git -C source status --porcelain --untracked-files=no)"
+          mvn -B -ntp -T 2C -f source/dhis-2/pom.xml -Pembedded -pl dhis-web-server -am -DskipTests -Dmaven.test.skip=true package | tee evidence/build.log
+          cp source/dhis-2/dhis-web-server/target/dhis.war evidence/
+          (cd evidence && sha256sum dhis.war > war.sha256)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: staging-build-${{ matrix.variant }}
+          path: evidence
+          compression-level: 0
+          retention-days: 5
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: staging-build-failure-${{ matrix.variant }}
+          path: |
+            evidence/*.log
+            source/dhis-2/dhis-services/dhis-service-analytics/target/surefire-reports/TEST-*.xml
+          retention-days: 5
+
+  sql:
+    name: PostgreSQL generated SQL parity and benchmark
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: staging-build-*
+          path: artifacts
+      - name: Verify build provenance and benchmark
+        run: |
+          set -euo pipefail
+          test "$(cat artifacts/staging-build-baseline/head.sha)" = "$BASE_SHA"
+          test "$(cat artifacts/staging-build-f3/head.sha)" = "$STAGING_SHA"
+          mkdir -p sql
+          cp -r artifacts/staging-build-baseline/sql sql/baseline
+          cp -r artifacts/staging-build-f3/sql sql/f3
+          python3 research/compare_runtime_pi.py sql | tee sql-result.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: staging-sql-results
+          path: sql-result.log
+          retention-days: 5
+
+  api:
+    name: Analytics API regression (${{ matrix.engine }})
+    needs: build
+    runs-on: ${{ matrix.engine == 'postgres' && 'ubuntu-latest' || 'ubuntu-22.04' }}
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [postgres, doris, clickhouse]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.STAGING_REPO }}
+          ref: ${{ env.STAGING_SHA }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: staging-build-*
+          path: artifacts
+      - uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/sierra-leone
+          key: research-analytics-sierra-leone-2.39.6
+      - name: Verify public fixture
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sierra-leone" api-results
+          dump="$RUNNER_TEMP/sierra-leone/dhis2-db-sierra-leone.sql.gz"
+          if [ ! -s "$dump" ]; then
+            curl --fail --location --retry 4 --retry-delay 10 --output "$dump.part" https://databases.dhis2.org/sierra-leone/2.39.6/analytics_be/dhis2-db-sierra-leone.sql.gz
+            mv "$dump.part" "$dump"
+          fi
+          gzip -t "$dump"
+          sha256sum "$dump" | tee api-results/fixture.sha256
+      - name: Reuse native builds; compare baseline and exact Staging HEAD
+        env:
+          ENGINE: ${{ matrix.engine }}
+          DORIS_VERSION: '3.0.7'
+          CLICKHOUSE_VERSION: '24.8'
+        run: |
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = "$STAGING_SHA"
+          out="$GITHUB_WORKSPACE/api-results"
+          export DHIS2_E2E_TEST_DUMP_PATH="$RUNNER_TEMP/sierra-leone"
+          export COMPOSE_PROJECT_NAME="staging-f3-$ENGINE"
+          tests='EnrollmentsQuery*Test,EnrollmentQueryTest,EventsQuery*Test,EventQuery*Test,EnrollmentsAggregate*Test,EventsAggregate*Test,EventAggregateTest'
+          extra=''
+          if [ "$ENGINE" = postgres ]; then
+            cp research/AnalyticsApiRuntimeBenchmarkTest.java source/dhis-2/dhis-test-e2e/src/test/java/org/hisp/dhis/analytics/
+            tests="AnalyticsApiRuntimeBenchmarkTest#programIndicatorQueries,$tests"
+          else
+            extra="-Danalytics.api.query.params=skipTrackedEntities=false&skipOutliers=true -Ddhis2.analytics.datasource=$ENGINE"
+          fi
+          export RESEARCH_TEST_ARGS="-Panalytics -Dtest=$tests -Dsurefire.runOrder=alphabetical $extra"
+          mkdir -p source/dhis-2/dhis-web-server/target "$RUNNER_TEMP/e2e-m2"
+          failed=0
+          for variant in baseline f3; do
+            a="$GITHUB_WORKSPACE/artifacts/staging-build-$variant"
+            expected="$BASE_SHA"
+            if [ "$variant" = f3 ]; then expected="$STAGING_SHA"; fi
+            test "$(cat "$a/head.sha")" = "$expected"
+            (cd "$a" && sha256sum -c war.sha256)
+            cp "$a/dhis.war" source/dhis-2/dhis-web-server/target/dhis.war
+            export DHIS2_IMAGE="dhis2-staging:$variant"
+            mvn -B -ntp -f source/docker/image/pom.xml antrun:run@prepare jib:dockerBuild "-Djib.to.image=$DHIS2_IMAGE"
+            set +e
+            (
+              set -euo pipefail
+              cd source/dhis-2/dhis-test-e2e
+              compose=(docker compose -f docker-compose.yml)
+              if [ "$ENGINE" != postgres ]; then
+                if [ "$variant" = baseline ]; then source "setup_${ENGINE}_links"; fi
+                compose+=(-f "docker-compose.$ENGINE.yml")
+              fi
+              compose+=(-f docker-compose.e2e.yml -f docker-compose.e2e-analytics.yml)
+              if [ "$ENGINE" != postgres ]; then compose+=(-f "docker-compose.$ENGINE-analytics.yml"); fi
+              compose+=(-f "$GITHUB_WORKSPACE/research/api-isolated-compose.yml")
+              if [ "$ENGINE" != postgres ]; then compose+=(-f "$GITHUB_WORKSPACE/research/staging-${ENGINE}-ports.yml"); fi
+              cleanup() {
+                "${compose[@]}" logs --no-color web > "$out/$variant-server.log" 2>&1 || true
+                "${compose[@]}" down --volumes --remove-orphans || true
+              }
+              trap cleanup EXIT
+              "${compose[@]}" up -d db redis s3 web
+              "${compose[@]}" run --rm --build -v "$RUNNER_TEMP/e2e-m2:/root/.m2" test | tee "$out/$variant-tests.log"
+            )
+            status=$?
+            set -e
+            echo "STAGING_API_RESULT engine=$ENGINE variant=$variant exit=$status"
+            if [ "$status" -ne 0 ]; then failed=1; fi
+            docker image rm "$DHIS2_IMAGE" || true
+          done
+          test "$failed" -eq 0
+          if [ "$ENGINE" = postgres ]; then
+            python3 research/compare_api_gate.py "$out" f3 | tee "$out/comparison.txt"
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: staging-api-${{ matrix.engine }}
+          path: api-results
+          retention-days: 5

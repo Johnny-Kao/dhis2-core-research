@@ -1,0 +1,5 @@
+services:
+  doris-fe:
+    ports: !reset []
+  doris-be:
+    ports: !reset []
