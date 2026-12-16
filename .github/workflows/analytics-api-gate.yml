@@ -4,7 +4,7 @@ on:
     inputs:
       scope:
         type: choice
-        options: [all, contracts, http]
+        options: [all, contracts, http, diagnose]
         default: all
 permissions:
   contents: read
@@ -60,7 +60,7 @@ jobs:
           name: contracts-${{ matrix.variant }}
           path: dhis-2/dhis-services/dhis-service-analytics/target/surefire-reports/TEST-*.xml
   http:
-    if: inputs.scope == 'all' || inputs.scope == 'http'
+    if: inputs.scope == 'all' || inputs.scope == 'http' || inputs.scope == 'diagnose'
     name: Same-runner HTTP comparison and upstream API regressions
     runs-on: ubuntu-latest
     timeout-minutes: 180
@@ -92,11 +92,15 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/api-results"
           sha256sum "$dump" | tee "$GITHUB_WORKSPACE/api-results/fixture.sha256"
       - name: Build real servers and test on fresh identical databases
+        env:
+          GATE_SCOPE: ${{ inputs.scope }}
         run: |
           set -euo pipefail
           export DHIS2_E2E_TEST_DUMP_PATH="$RUNNER_TEMP/sierra-leone"
           out="$GITHUB_WORKSPACE/api-results"
-          for variant in baseline f2 f3; do
+          variants=(baseline f2 f3)
+          if [ "$GATE_SCOPE" = diagnose ]; then variants=(baseline); fi
+          for variant in "${variants[@]}"; do
             case "$variant" in
               baseline) ref=e8689f5e90165ceaa3823f0cfa3d9ec6af062365
                 tests='AnalyticsApiRuntimeBenchmarkTest,TrackedEntityQuery*Test,EnrollmentsQuery*Test,EnrollmentQueryTest,EventsQuery*Test,EventQueryTest' ;;
@@ -105,6 +109,9 @@ jobs:
               f3) ref=cab907972754e7357bdfcbf433f047294f149989
                 tests='AnalyticsApiRuntimeBenchmarkTest#programIndicatorQueries,EnrollmentsQuery*Test,EnrollmentQueryTest,EventsQuery*Test,EventQueryTest' ;;
             esac
+            if [ "$GATE_SCOPE" = diagnose ]; then
+              tests='AnalyticsApiRuntimeBenchmarkTest#programIndicatorQueries -Dresearch.pi.diagnose=true'
+            fi
             path="$RUNNER_TEMP/api-$variant"
             git worktree add --detach "$path" "$ref"
             git -C "$path" rev-parse HEAD | tee "$out/$variant.sha"
@@ -128,7 +135,9 @@ jobs:
             git worktree remove --force "$path"
             docker image rm "$DHIS2_IMAGE"
           done
-          python3 research/compare_api_gate.py "$out" | tee "$out/comparison.txt"
+          if [ "$GATE_SCOPE" != diagnose ]; then
+            python3 research/compare_api_gate.py "$out" | tee "$out/comparison.txt"
+          fi
       - uses: actions/upload-artifact@v7
         if: always()
         with:

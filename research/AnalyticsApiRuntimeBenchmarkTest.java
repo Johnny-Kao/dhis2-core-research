@@ -85,21 +85,33 @@ class AnalyticsApiRuntimeBenchmarkTest extends AnalyticsApiTest {
         metadata.get(id).validateStatus(200);
         created.add(id);
       }
-      for (int count : new int[] {1, 5, 10}) {
-        String ids = String.join(",", created.subList(0, count));
-        var params = new QueryParamsBuilder()
-            .add("dimension=ou:USER_ORGUNIT," + ids)
-            .add("headers=ouname,enrollmentdate," + ids)
-            .add("asc=enrollmentdate,ouname")
-            .add("relativePeriodDate=2019-02-01")
-            .add("lastUpdated=LAST_10_YEARS")
-            .add("displayProperty=NAME")
-            .add("rowContext=true")
-            .add("totalPages=false")
-            .add("outputType=ENROLLMENT")
-            .add("pageSize=1000")
-            .add("page=1");
-        measure("pi-" + count, () -> actions.get(PROGRAM, JSON, JSON, params));
+      if (Boolean.getBoolean("research.pi.diagnose")) {
+        String ids = String.join(",", created.subList(0, 5));
+        int failed = 0;
+        // Keep the original failing request unchanged; the other two cases isolate identity
+        // and ties. created/lastupdated are supported sort fields, not assumed unique.
+        String[][] cases = {
+          {"original", "ouname,enrollmentdate,", "enrollmentdate,ouname"},
+          {"identity", "pi,ouname,enrollmentdate,", "enrollmentdate,ouname"},
+          {"more-sort-keys", "pi,ouname,enrollmentdate,created,lastupdated,",
+              "enrollmentdate,ouname,created,lastupdated"}
+        };
+        for (String[] c : cases) {
+          var params = piParams(ids, c[1], c[2]);
+          try {
+            measure("diagnostic-" + c[0], () -> actions.get(PROGRAM, JSON, JSON, params));
+          } catch (AssertionError ex) {
+            failed++;
+            System.out.println("PI_DIAGNOSTIC_FAILED case=" + c[0] + " " + ex.getMessage());
+          }
+        }
+        assertEquals(0, failed, "Unstable diagnostic workloads; see PI_DIAGNOSTIC logs");
+      } else {
+        for (int count : new int[] {1, 5, 10}) {
+          String ids = String.join(",", created.subList(0, count));
+          var params = piParams(ids, "ouname,enrollmentdate,", "enrollmentdate,ouname");
+          measure("pi-" + count, () -> actions.get(PROGRAM, JSON, JSON, params));
+        }
       }
     } finally {
       for (String id : created) {
@@ -108,9 +120,26 @@ class AnalyticsApiRuntimeBenchmarkTest extends AnalyticsApiTest {
     }
   }
 
+  private static QueryParamsBuilder piParams(String ids, String headers, String sort) {
+    return new QueryParamsBuilder()
+        .add("dimension=ou:USER_ORGUNIT," + ids)
+        .add("headers=" + headers + ids)
+        .add("asc=" + sort)
+        .add("relativePeriodDate=2019-02-01")
+        .add("lastUpdated=LAST_10_YEARS")
+        .add("displayProperty=NAME")
+        .add("rowContext=true")
+        .add("totalPages=false")
+        .add("outputType=ENROLLMENT")
+        .add("pageSize=1000")
+        .add("page=1");
+  }
+
   private static void measure(String name, Supplier<ApiResponse> request) throws Exception {
     double[] times = new double[21];
     String expected = null;
+    JsonObject first = null;
+    int mismatches = 0;
     int rows = 0, columns = 0;
     for (int i = 0; i < times.length + 4; i++) {
       long start = System.nanoTime();
@@ -130,14 +159,78 @@ class AnalyticsApiRuntimeBenchmarkTest extends AnalyticsApiTest {
       }
       String checksum = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
           .digest(canonical(checked).toString().getBytes(StandardCharsets.UTF_8)));
-      if (expected == null) expected = checksum;
-      else assertEquals(expected, checksum, "Unstable response: " + name);
+      if (expected == null) {
+        expected = checksum;
+        first = checked.deepCopy();
+      } else if (!expected.equals(checksum)) {
+        mismatches++;
+        // Report aggregate differences only, never patient-like row contents or identifiers.
+        if (mismatches <= 3) diagnoseDifference(name, i, first, checked);
+        if (!Boolean.getBoolean("research.pi.diagnose")) {
+          assertEquals(expected, checksum, "Unstable response: " + name);
+        }
+      }
       if (i >= 4) times[i - 4] = elapsed;
     }
+    System.out.printf("PI_DIAGNOSTIC_SUMMARY case=%s mismatches=%d%n", name, mismatches);
+    assertEquals(0, mismatches, "Unstable response: " + name);
     Arrays.sort(times);
     System.out.printf(Locale.ROOT,
         "API_RUNTIME name=%s rows=%d cols=%d median_ms=%.3f p95_ms=%.3f checksum=%s samples=%s%n",
         name, rows, columns, times[10], times[19], expected, Arrays.toString(times));
+  }
+
+  private static void diagnoseDifference(
+      String name, int iteration, JsonObject before, JsonObject after) {
+    List<String> changed = new ArrayList<>();
+    for (String key : before.keySet()) {
+      if (!canonical(before.get(key)).equals(canonical(after.get(key)))) changed.add(key);
+    }
+    JsonArray a = before.getAsJsonArray("rows");
+    JsonArray b = after.getAsJsonArray("rows");
+    var counts = new java.util.HashMap<String, Integer>();
+    for (JsonElement row : a) counts.merge(canonical(row).toString(), 1, Integer::sum);
+    for (JsonElement row : b) counts.merge(canonical(row).toString(), -1, Integer::sum);
+    int removed = counts.values().stream().filter(v -> v > 0).mapToInt(v -> v).sum();
+    int added = counts.values().stream().filter(v -> v < 0).mapToInt(v -> -v).sum();
+    int positional = 0;
+    for (int i = 0; i < Math.min(a.size(), b.size()); i++) {
+      if (!a.get(i).equals(b.get(i))) positional++;
+    }
+    System.out.printf(
+        "PI_DIAGNOSTIC case=%s iteration=%d changed=%s row_count=%d/%d positional=%d removed=%d added=%d%n",
+        name, iteration, changed, a.size(), b.size(), positional, removed, added);
+    // For identity workloads, compare values by enrollment UID, independent of position.
+    if (name.equals("diagnostic-identity") || name.equals("diagnostic-more-sort-keys")) {
+      assertEquals("pi", before.getAsJsonArray("headers").get(0).getAsJsonObject().get("name").getAsString());
+      assertEquals("pi", after.getAsJsonArray("headers").get(0).getAsJsonObject().get("name").getAsString());
+      var left = rowsByEnrollment(a);
+      var right = rowsByEnrollment(b);
+      var shared = new java.util.HashSet<>(left.keySet());
+      shared.retainAll(right.keySet());
+      int different = 0;
+      int[] columns = new int[a.get(0).getAsJsonArray().size()];
+      for (String id : shared) {
+        JsonArray oldRow = left.get(id), newRow = right.get(id);
+        if (!oldRow.equals(newRow)) different++;
+        for (int c = 0; c < columns.length; c++) {
+          if (!oldRow.get(c).equals(newRow.get(c))) columns[c]++;
+        }
+      }
+      System.out.printf(
+          "PI_DIAGNOSTIC_IDENTITY case=%s unique=%d/%d shared=%d changed_same_id=%d changed_columns=%s%n",
+          name, left.size(), right.size(), shared.size(), different, Arrays.toString(columns));
+    }
+  }
+
+  private static java.util.Map<String, JsonArray> rowsByEnrollment(JsonArray rows) {
+    var result = new java.util.HashMap<String, JsonArray>();
+    for (JsonElement element : rows) {
+      JsonArray row = element.getAsJsonArray();
+      String id = row.get(0).getAsString();
+      assertTrue(result.put(id, row) == null, "Duplicate enrollment in diagnostic response");
+    }
+    return result;
   }
 
   private static JsonElement canonical(JsonElement element) {
