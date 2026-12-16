@@ -1,0 +1,96 @@
+# Scheduled performance tests - runs a matrix of tests on a schedule
+name: Performance tests scheduled
+run-name: Performance tests scheduled
+
+on:
+  # NOTE: workflow_dispatch is only to test this workflow! Use ./performance-tests.yml to test a
+  # single DHIS2 version and ./performance-tests-compare.yml if you want to compare a baseline
+  # version against a candidate
+  workflow_dispatch:
+  schedule:
+    # Run at 1 AM UTC every day
+    - cron: "0 1 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  run-scheduled-tests:
+    name: ${{ matrix.name }}
+    if: github.repository == 'dhis2/dhis2-core'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # CAPTURE_SQL_STATS: per query statistics to evaluate, see
+          # dhis-2/dhis-test-performance/README.md.
+          - name: tracker-smoke
+            env: |
+              DHIS2_IMAGE=dhis2/core-dev:latest
+              SIMULATION_CLASS=org.hisp.dhis.test.tracker.TrackerTest
+              CAPTURE_SQL_STATS=on
+              MVN_ARGS=-Dprofile=smoke
+            slack_webhook_secret: SLACK_WEBHOOK_TRACKER_BACKEND
+          - name: tracker-load
+            env: |
+              DHIS2_IMAGE=dhis2/core-dev:latest
+              SIMULATION_CLASS=org.hisp.dhis.test.tracker.TrackerTest
+              CAPTURE_SQL_STATS=on
+              MVN_ARGS=-Dprofile=load
+            slack_webhook_secret: SLACK_WEBHOOK_TRACKER_BACKEND
+          # ancShare is the share of the users on ANC, the others on EIR. Smoke runs one program per
+          # run: EIR (0), then ANC (1).
+          - name: perfland-mnch-smoke-eir
+            env: |
+              DHIS2_IMAGE=dhis2/core-dev:latest
+              SIMULATION_CLASS=org.hisp.dhis.test.tracker.PerfLandMnchTrackerTest
+              DB_TYPE=perfland-mnch
+              DB_VERSION=dev
+              CAPTURE_SQL_STATS=on
+              MVN_ARGS="-Dprofile=smoke -DancShare=0"
+            slack_webhook_secret: SLACK_WEBHOOK_TRACKER_BACKEND
+          - name: perfland-mnch-smoke-anc
+            env: |
+              DHIS2_IMAGE=dhis2/core-dev:latest
+              SIMULATION_CLASS=org.hisp.dhis.test.tracker.PerfLandMnchTrackerTest
+              DB_TYPE=perfland-mnch
+              DB_VERSION=dev
+              CAPTURE_SQL_STATS=on
+              MVN_ARGS="-Dprofile=smoke -DancShare=1"
+            slack_webhook_secret: SLACK_WEBHOOK_TRACKER_BACKEND
+          # EIR and ANC at the same time, half of the users on each
+          - name: perfland-mnch-load
+            env: |
+              DHIS2_IMAGE=dhis2/core-dev:latest
+              SIMULATION_CLASS=org.hisp.dhis.test.tracker.PerfLandMnchTrackerTest
+              DB_TYPE=perfland-mnch
+              DB_VERSION=dev
+              CAPTURE_SQL_STATS=on
+              MVN_ARGS="-Dprofile=load -DancShare=0.5"
+            slack_webhook_secret: SLACK_WEBHOOK_TRACKER_BACKEND
+          - name: users-smoke
+            env: |
+              DHIS2_IMAGE=dhis2/core-dev:latest
+              SIMULATION_CLASS=org.hisp.dhis.test.platform.UsersPerformanceTest
+              DB_DIR=dev
+              DB_TYPE=platform-perf
+              DB_VERSION=44-2026-06-30
+              WARMUP=2
+              MVN_ARGS="-Diterations=10 -Dprofile=smoke"
+            slack_webhook_secret: SLACK_WEBHOOK_PLATFORM_PERFORMANCE
+          - name: users-load
+            env: |
+              DHIS2_IMAGE=dhis2/core-dev:latest
+              SIMULATION_CLASS=org.hisp.dhis.test.platform.UsersPerformanceTest
+              DB_DIR=dev
+              DB_TYPE=platform-perf
+              DB_VERSION=44-2026-06-30
+              MVN_ARGS=-Diterations=30
+            slack_webhook_secret: SLACK_WEBHOOK_PLATFORM_PERFORMANCE
+    uses: ./.github/workflows/performance-tests.yml
+    with:
+      perf_tests_git_ref: master
+      test_env: ${{ matrix.env }}
+      test_name: ${{ matrix.name }}
+    secrets:
+      slack_webhook: ${{ secrets[matrix.slack_webhook_secret] }}

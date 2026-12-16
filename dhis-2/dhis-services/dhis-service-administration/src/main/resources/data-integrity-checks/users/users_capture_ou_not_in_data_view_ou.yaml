@@ -1,0 +1,83 @@
+# Copyright (c) 2004-2022, University of Oslo
+# All rights reserved.
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions are met:
+# Redistributions of source code must retain the above copyright notice, this
+# list of conditions and the following disclaimer.
+#
+# Redistributions in binary form must reproduce the above copyright notice,
+# this list of conditions and the following disclaimer in the documentation
+# and/or other materials provided with the distribution.
+# Neither the name of the HISP project nor the names of its contributors may
+# be used to endorse or promote products derived from this software without
+# specific prior written permission.
+#
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+# ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+# WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+# DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+# ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+# (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+# ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+# (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+# SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+#
+---
+name: users_capture_ou_not_in_data_view_ou
+description: Users which have a data capture organisation unit which is not in their data view organisation unit hierarchy
+section: Users
+section_order: 1
+summary_sql: >-
+  WITH flagged AS (
+  SELECT um.userinfoid, ou.name
+  FROM usermembership um
+  JOIN organisationunit ou ON ou.organisationunitid = um.organisationunitid
+  WHERE EXISTS (SELECT 1 FROM userdatavieworgunits h WHERE h.userinfoid = um.userinfoid)
+  AND NOT EXISTS (
+  SELECT 1
+  FROM userdatavieworgunits h
+  JOIN organisationunit hou ON hou.organisationunitid = h.organisationunitid
+  WHERE h.userinfoid = um.userinfoid
+  AND hou.uid = ANY(ou.patharray)
+  )
+  )
+  SELECT COUNT(DISTINCT userinfoid) as count,
+  100.0 * COUNT(DISTINCT userinfoid) / NULLIF((SELECT COUNT(*) FROM userinfo), 0) as percent
+  FROM flagged;
+details_sql: >-
+  WITH flagged AS (
+  SELECT um.userinfoid, ou.name
+  FROM usermembership um
+  JOIN organisationunit ou ON ou.organisationunitid = um.organisationunitid
+  WHERE EXISTS (SELECT 1 FROM userdatavieworgunits h WHERE h.userinfoid = um.userinfoid)
+  AND NOT EXISTS (
+  SELECT 1
+  FROM userdatavieworgunits h
+  JOIN organisationunit hou ON hou.organisationunitid = h.organisationunitid
+  WHERE h.userinfoid = um.userinfoid
+  AND hou.uid = ANY(ou.patharray)
+  )
+  )
+  SELECT ui.uid,
+  ui.username as name,
+  NULL as comment,
+  array_agg(f.name ORDER BY f.name) as refs
+  FROM flagged f
+  JOIN userinfo ui ON ui.userinfoid = f.userinfoid
+  GROUP BY ui.uid, ui.username;
+details_id_type: users
+severity: SEVERE
+introduction: >
+  Users who can enter data should be able to view their own data. This check identifies users who have
+  a data capture organisation unit which is not within  one of their data view organisation unit hierarchy.
+  This can lead to a situation where a user can enter data, but cannot view the data that they have entered.
+recommendation: >
+  Users should at least have access to view the data that they have entered. Using the results
+  of the details SQL view, identify the affected users and the organisation units where they
+  have access to enter data. The user should have at least all of their data capture organisation units
+  specified in their data view organisation units. Alternatively, you can set the data view organisation units
+  to be at a higher level in the hierarchy. Setting the data view organisation unit to a level above the data
+    capture organisation unit will allow the user to view all data entered at the data view organisation unit
+    and below.
