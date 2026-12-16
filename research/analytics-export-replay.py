@@ -87,46 +87,131 @@ def timed(query):
     sql(query)
     return time.monotonic() - t
 
+STAT_COLUMNS = ("avg_middle_value", "percentile_middle_value", "mad", "std_dev")
+KEY_COLUMNS = ("dataelementid", "sourceid", "periodid",
+               "categoryoptioncomboid", "attributeoptioncomboid")
+
+def quoted(name):
+    return '"' + name.replace('"', '""') + '"'
+
+def diff_rows(base, other, columns=None):
+    projection = ", ".join(map(quoted, columns)) if columns else "*"
+    return sql(f"select (select count(*) from (select {projection} from {base} except all select {projection} from {other}) a), "
+               f"(select count(*) from (select {projection} from {other} except all select {projection} from {base}) b);")
+
+def diagnose(base, other):
+    columns = json.loads(sql(f"select json_agg(attname order by attnum) from pg_attribute "
+                            f"where attrelid = '{base}'::regclass and attnum > 0 and not attisdropped;"))
+    stable = [c for c in columns if c not in STAT_COLUMNS]
+    details = {"without_statistics": diff_rows(base, other, stable), "statistics": {}}
+    for col in STAT_COLUMNS:
+        assert col in columns, col
+        details["statistics"][col] = {"multiset_with_stable_columns": diff_rows(base, other, stable + [col])}
+        # Only compare numeric deltas where the data-value key is unique in both tables.
+        # Duplicate keys are still checked by EXCEPT ALL above.
+        keys = ", ".join(map(quoted, KEY_COLUMNS))
+        c = quoted(col)
+        q = f"""
+        with a as (select {keys}, min({c}) as v from {base} group by {keys} having count(*) = 1),
+             b as (select {keys}, min({c}) as v from {other} group by {keys} having count(*) = 1),
+             d as (select a.v as av, b.v as bv from a join b using ({keys}))
+        select json_build_object(
+          'matched_unique_keys', count(*),
+          'unequal', count(*) filter (where av is distinct from bv),
+          'null_mismatch', count(*) filter (where (av is null) <> (bv is null)),
+          'nonfinite_mismatch', count(*) filter (where av is distinct from bv and
+              (av::text in ('NaN','Infinity','-Infinity') or bv::text in ('NaN','Infinity','-Infinity'))),
+          'max_absolute_delta', max(abs(av::numeric-bv::numeric)) filter
+              (where av::text not in ('NaN','Infinity','-Infinity') and bv::text not in ('NaN','Infinity','-Infinity')),
+          'max_relative_delta', max(abs(av::numeric-bv::numeric) /
+              greatest(abs(av::numeric),abs(bv::numeric))) filter
+              (where av::text not in ('NaN','Infinity','-Infinity') and bv::text not in ('NaN','Infinity','-Infinity')
+               and greatest(abs(av),abs(bv)) > 0))
+        from d;
+        """
+        details["statistics"][col]["unique_key_deltas"] = json.loads(sql(q))
+    if details["without_statistics"] != "0|0":
+        details["nonstat_columns_by_key"] = {
+            col: diff_rows(base, other, list(KEY_COLUMNS) + [col])
+            for col in stable if col not in KEY_COLUMNS
+        }
+    return details
+
 # Isolated research schema in a disposable CI fixture only.
 # No writes to operational or analytics source tables.
 sql("create schema research_export;")
-stats = stats_span(queries[years[0]][0])[1]
-assert all(stats_span(q)[1] == stats for y in years for q in queries[y])
-results = {}
+results = {"rounds": [], "failures": []}
+failures = results["failures"]
 try:
-    # Reproduce native SQL with EXPLAIN ANALYZE on scratch output, not just an estimated plan.
+    stats = stats_span(queries[years[0]][0])[1]
+    assert all(stats_span(q)[1] == stats for y in years for q in queries[y])
     y = years[0]
     sql(f"create table research_export.plan_probe (like public.analytics_{y} including defaults);")
     plan = sql("explain (analyze, buffers, settings, format json) " + target(queries[y][0], "plan_probe") + ";")
     (out / "native-numeric-plan.json").write_text(plan + "\n")
     sql("drop table research_export.plan_probe;")
-    # Materialize the exact original aggregate, not a rewritten statistical formula.
-    results["stats_build_seconds"] = timed("create table research_export.stats as " + stats + ";")
-    results["stats_index_seconds"] = timed("create unique index on research_export.stats (dataelementid,sourceid,categoryoptioncomboid,attributeoptioncomboid); analyze research_export.stats;")
-    for y in years:
-        native = queries[y]
-        variants = {"baseline": native, "a": [shared(q) for q in native],
-                    "b": [merged(native)], "ab": [shared(merged(native))]}
-        results[y] = {}
-        for name, qs in variants.items():
-            tbl = f"y{y}_{name}"
-            sql(f"create table research_export.{tbl} (like public.analytics_{y} including defaults);")
-            statements = ";\n".join(target(q, tbl) for q in qs) + ";"
-            (out / f"{y}-{name}.sql").write_text(statements)
-            seconds = timed(statements)
-            count = int(sql(f"select count(*) from research_export.{tbl};"))
-            results[y][name] = {"seconds": seconds, "rows": count}
-            if name != "baseline":
-                base = f"research_export.y{y}_baseline"
-                other = f"research_export.{tbl}"
-                diff = sql(f"select (select count(*) from (select * from {base} except all select * from {other}) a), (select count(*) from (select * from {other} except all select * from {base}) b);")
-                results[y][name]["multiset_diff"] = diff
-                print(y, name, "seconds", seconds, "rows", count, "diff", diff, flush=True)
-                assert diff == "0|0", (y, name, diff)
-                sql(f"drop table {other};")
-        sql(f"drop table research_export.y{y}_baseline;")
-    results["warning"] = "Sequential exploratory replay; excludes original 3-worker scheduling and uses post-suite fixture state. No production lifecycle or concurrency equivalence claimed."
+    for round_id, order in enumerate((("baseline", "a", "b", "ab"), ("ab", "b", "a", "baseline")), 1):
+        run = {"round": round_id, "order": order, "years": {}}
+        results["rounds"].append(run)
+        # Separate build costs, one fresh materialization per round.
+        run["stats_build_seconds"] = timed("create table research_export.stats as " + stats + ";")
+        run["stats_index_seconds"] = timed("create unique index on research_export.stats (dataelementid,sourceid,categoryoptioncomboid,attributeoptioncomboid); analyze research_export.stats;")
+        for y in (years if round_id == 1 else reversed(years)):
+            native = queries[y]
+            year_result = run["years"][y] = {}
+            variants = {
+                "baseline": lambda: native,
+                "a": lambda: [shared(q) for q in native],
+                "b": lambda: [merged(native)],
+                "ab": lambda: [shared(merged(native))],
+            }
+            tables = {}
+            for name in order:
+                tbl = f"y{y}_{name}_r{round_id}"
+                entry = year_result[name] = {}
+                try:
+                    qs = variants[name]()
+                    sql(f"create table research_export.{tbl} (like public.analytics_{y} including defaults);")
+                    statements = ";\n".join(target(q, tbl) for q in qs) + ";"
+                    (out / f"{y}-{name}-r{round_id}.sql").write_text(statements)
+                    entry["seconds"] = timed(statements)
+                    entry["rows"] = int(sql(f"select count(*) from research_export.{tbl};"))
+                    assert entry["rows"] > 0, "empty result"
+                    tables[name] = f"research_export.{tbl}"
+                    print(round_id, y, name, "seconds", entry["seconds"], "rows", entry["rows"], flush=True)
+                except Exception as exc:
+                    entry["error"] = str(exc)
+                    failures.append([round_id, y, name, str(exc)])
+            if "baseline" in tables:
+                base = tables["baseline"]
+                comparisons = [(name, tables[name]) for name in tables if name != "baseline"]
+                if round_id == 2:
+                    previous = f"research_export.y{y}_baseline_r1"
+                    if sql(f"select to_regclass('{previous}') is not null;") == "t":
+                        comparisons.append(("baseline_repeat", previous))
+                for name, other in comparisons:
+                    entry = year_result.setdefault(name, {})
+                    try:
+                        diff = diff_rows(base, other)
+                        entry["multiset_diff"] = diff
+                        print(round_id, y, name, "diff", diff, flush=True)
+                        if diff != "0|0":
+                            failures.append([round_id, y, name, diff])
+                            entry["diagnostics"] = diagnose(base, other)
+                            print(json.dumps(entry["diagnostics"]), flush=True)
+                    except Exception as exc:
+                        entry["comparison_error"] = str(exc)
+                        failures.append([round_id, y, name, str(exc)])
+            else:
+                failures.append([round_id, y, "baseline", "no baseline for comparison"])
+            for name, table in tables.items():
+                if round_id != 1 or name != "baseline":
+                    sql(f"drop table {table};")
+            (out / "replay-results.json").write_text(json.dumps(results, indent=2))
+        sql("drop table research_export.stats;")
+    results["warning"] = "Sequential post-suite screening, with fixed and reversed order; materialization warms shared inputs. Not production wall time or snapshot/concurrency equivalence."
 finally:
     (out / "replay-results.json").write_text(json.dumps(results, indent=2))
     sql("drop schema research_export cascade;")
 print(json.dumps(results, indent=2))
+assert not failures, f"{len(failures)} failed checks; see complete replay evidence"
