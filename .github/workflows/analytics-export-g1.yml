@@ -1,0 +1,98 @@
+name: Analytics export G1 native SQL profiling
+on:
+  push:
+    branches: [research/analytics-export-generation]
+    paths:
+      - '.github/workflows/analytics-export-g1.yml'
+      - 'research/analytics-export-replay.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    env:
+      BASE_SHA: 716a10a773d8d90d30ce6561455b4010b43718b5
+      MAVEN_OPTS: -Daether.connector.http.retryHandler.count=5 -Daether.connector.http.retryHandler.interval=10000
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: dhis2/dhis2-core
+          ref: 716a10a773d8d90d30ce6561455b4010b43718b5
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: source/**/pom.xml
+      - uses: actions/cache@v6
+        with:
+          path: ${{runner.temp}}/sierra-leone
+          key: research-analytics-sierra-leone-2.39.6
+      - name: Prepare exact upstream and public fixture
+        run: |
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = "$BASE_SHA"
+          mkdir -p "$RUNNER_TEMP/sierra-leone" evidence
+          dump="$RUNNER_TEMP/sierra-leone/dhis2-db-sierra-leone.sql.gz"
+          if [ ! -s "$dump" ]; then
+            curl --fail --location --retry 4 --output "$dump.part" https://databases.dhis2.org/sierra-leone/2.39.6/analytics_be/dhis2-db-sierra-leone.sql.gz
+            mv "$dump.part" "$dump"
+          fi
+          gzip -t "$dump"
+          sha256sum "$dump" | tee evidence/fixture.sha256
+          git -C source rev-parse HEAD > evidence/source.sha
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("source/dhis-2/dhis-services/dhis-service-analytics/src/main/java/org/hisp/dhis/analytics/table/JdbcAnalyticsTableManager.java")
+          s = p.read_text()
+          key = '    invokeTimeAndLog(sql.toString(), "Populating table:'
+          assert s.count(key) == 1
+          line = '    log.info("RESEARCH_EXPORT_SQL {}", java.util.Base64.getEncoder().encodeToString(sql.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)));\n'
+          p.write_text(s.replace(key, line + key))
+          PY
+          git -C source diff > evidence/instrumentation.diff
+      - name: Build upstream server with SQL capture only
+        run: |
+          set -euo pipefail
+          mvn -B -ntp -T 2C -f source/dhis-2/pom.xml -Pembedded -pl dhis-web-server -am -DskipTests -Dmaven.test.skip=true package | tee evidence/build.log
+          mvn -B -ntp -f source/docker/image/pom.xml antrun:run@prepare jib:dockerBuild -Djib.to.image=dhis2-research:export-g1
+      - name: Native full PostgreSQL analytics E2E and isolated candidate replay
+        run: |
+          set -euo pipefail
+          export EVIDENCE="$GITHUB_WORKSPACE/evidence"
+          export SERVER_LOG="$EVIDENCE/server.log"
+          export DHIS2_E2E_TEST_DUMP_PATH="$RUNNER_TEMP/sierra-leone"
+          export DHIS2_IMAGE=dhis2-research:export-g1
+          export COMPOSE_PROJECT_NAME=research-export-g1
+          cd source/dhis-2/dhis-test-e2e
+          compose=(docker compose -f docker-compose.yml -f docker-compose.e2e.yml -f docker-compose.e2e-analytics.yml)
+          cleanup() {
+            "${compose[@]}" logs --no-color web > "$SERVER_LOG" 2>&1 || true
+            "${compose[@]}" down --volumes --remove-orphans || true
+          }
+          trap cleanup EXIT
+          "${compose[@]}" up --remove-orphans --exit-code-from test | tee "$EVIDENCE/native-tests.log"
+          grep -E 'Tests run: [0-9]+, Failures: 0, Errors: 0' "$EVIDENCE/native-tests.log"
+          "${compose[@]}" logs --no-color web > "$SERVER_LOG"
+          "${compose[@]}" start db
+          export DB_CONTAINER="$("${compose[@]}" ps -q db)"
+          test -n "$DB_CONTAINER"
+          for n in $(seq 1 90); do
+            if docker exec "$DB_CONTAINER" pg_isready -U dhis -d dhis >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          docker exec "$DB_CONTAINER" pg_isready -U dhis -d dhis
+          python3 "$GITHUB_WORKSPACE/research/analytics-export-replay.py" | tee "$EVIDENCE/replay.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: analytics-export-g1-evidence
+          path: evidence
+          retention-days: 7
