@@ -87,6 +87,7 @@ public class TrackedEntityListGrid extends ListGrid {
    */
   public Grid addNamedRows(SqlRowSet rs) {
     String[] cols = getHeaders().stream().map(GridHeader::getName).toArray(String[]::new);
+    ColumnMetadata[] metadata = new ColumnMetadata[cols.length];
     Set<String> headersSet = new LinkedHashSet<>();
     Map<Integer, Map<String, Object>> rowContext = new HashMap<>();
 
@@ -98,26 +99,11 @@ public class TrackedEntityListGrid extends ListGrid {
         if (headerExists(cols[i])) {
           String columnLabel = cols[i];
 
-          boolean columnHasLegendSet =
-              commonParsedParams
-                  .streamDimensions()
-                  .filter(DimensionIdentifier::hasLegendSet)
-                  .map(DimensionIdentifier::getKey)
-                  .anyMatch(columnLabel::equals);
+          if (metadata[i] == null) {
+            metadata[i] = resolveColumn(columnLabel);
+          }
 
-          boolean columnHasOptionSet =
-              commonParsedParams
-                  .streamDimensions()
-                  .filter(DimensionIdentifier::hasOptionSet)
-                  .map(DimensionIdentifier::getKey)
-                  .anyMatch(columnLabel::equals);
-
-          boolean skipRounding =
-              commonRequestParams.isSkipRounding() || columnHasLegendSet || columnHasOptionSet;
-
-          Object value =
-              getValueAndRoundIfNecessary(
-                  rs, columnHasLegendSet ? columnLabel + LEGEND : columnLabel, skipRounding);
+          Object value = getValueAndRoundIfNecessary(rs, metadata[i]);
           addValue(value);
           headersSet.add(columnLabel);
 
@@ -137,11 +123,30 @@ public class TrackedEntityListGrid extends ListGrid {
     return this;
   }
 
-  private Object getValueAndRoundIfNecessary(
-      SqlRowSet rs, String columnLabel, boolean skipRounding) {
-    ValueType valueType = getValueType(columnLabel);
+  private record ColumnMetadata(String label, boolean skipRounding, ValueType valueType) {}
+
+  private ColumnMetadata resolveColumn(String columnLabel) {
+    boolean hasLegendSet =
+        commonParsedParams
+            .streamDimensions()
+            .filter(DimensionIdentifier::hasLegendSet)
+            .map(DimensionIdentifier::getKey)
+            .anyMatch(columnLabel::equals);
+    boolean hasOptionSet =
+        commonParsedParams
+            .streamDimensions()
+            .filter(DimensionIdentifier::hasOptionSet)
+            .map(DimensionIdentifier::getKey)
+            .anyMatch(columnLabel::equals);
+    String valueLabel = hasLegendSet ? columnLabel + LEGEND : columnLabel;
+    boolean skipRounding = commonRequestParams.isSkipRounding() || hasLegendSet || hasOptionSet;
+    return new ColumnMetadata(valueLabel, skipRounding, getValueType(valueLabel));
+  }
+
+  private Object getValueAndRoundIfNecessary(SqlRowSet rs, ColumnMetadata metadata) {
+    String columnLabel = metadata.label();
     Object value = rs.getObject(columnLabel);
-    if (skipRounding || isNotRoundableType(valueType)) {
+    if (metadata.skipRounding() || isNotRoundableType(metadata.valueType())) {
       return value;
     }
     // if roundable type we try to parse from string into double and round it
