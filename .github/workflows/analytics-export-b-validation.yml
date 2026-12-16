@@ -1,0 +1,59 @@
+name: Analytics export B G2 paired benchmark and engine regression
+on:
+  push:
+    branches: [research/analytics-export-b]
+    paths:
+      - '.github/workflows/analytics-export-b-validation.yml'
+      - 'research/analytics-export-b-validation.sh'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {engine: postgres, round: 1, order: 'baseline candidate'}
+          - {engine: postgres, round: 2, order: 'candidate baseline'}
+          - {engine: postgres, round: 3, order: 'baseline candidate'}
+          - {engine: postgres, round: 4, order: 'candidate baseline'}
+          - {engine: doris, round: 1, order: candidate}
+          - {engine: clickhouse, round: 1, order: candidate}
+    env:
+      BASE_SHA: 716a10a773d8d90d30ce6561455b4010b43718b5
+      MAVEN_OPTS: -Daether.connector.http.retryHandler.count=5 -Daether.connector.http.retryHandler.interval=10000
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: dhis2/dhis2-core
+          ref: 716a10a773d8d90d30ce6561455b4010b43718b5
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: source/**/pom.xml
+      - uses: actions/cache@v6
+        with:
+          path: ${{runner.temp}}/sierra-leone
+          key: research-analytics-sierra-leone-2.39.6
+      - name: Build and validate paired export or engine regression
+        env:
+          ENGINE: ${{ matrix.engine }}
+          ROUND: ${{ matrix.round }}
+          RUN_ORDER: ${{ matrix.order }}
+        run: bash research/analytics-export-b-validation.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: g2-validation-${{ matrix.engine }}-${{ matrix.round }}
+          path: evidence
+          retention-days: 7
