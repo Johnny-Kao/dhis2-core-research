@@ -1,0 +1,96 @@
+name: DHIS2 Research GC
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include:
+          - name: baseline-analytics
+            ref: gc/baseline
+            module: dhis-services/dhis-service-analytics
+            profile: unit-test
+            tests: GridAdaptorTest,SqlRowSetJsonExtractorDelegatorTest,DefaultProgramIndicatorSubqueryBuilderTest,ProgramIndicatorPlaceholderUtilsTest
+          - name: F2-grid
+            ref: gc/f2-grid
+            module: dhis-services/dhis-service-analytics
+            profile: unit-test
+            tests: TrackedEntityListGridTest,GridAdaptorTest,SqlRowSetJsonExtractorDelegatorTest
+          - name: F2b-selection
+            ref: gc/f2b-selection
+            module: dhis-services/dhis-service-analytics
+            profile: unit-test
+            tests: SqlRowSetJsonExtractorDelegatorTest,GridAdaptorTest
+          - name: F3-PI
+            ref: gc/f3-pi
+            module: dhis-services/dhis-service-analytics
+            profile: unit-test
+            tests: DefaultProgramIndicatorSubqueryBuilderTest,ProgramIndicatorSubqueryBuilderTest,ProgramIndicatorPlaceholderUtilsTest
+          - name: F1-relationship
+            ref: gc/f1-relationship
+            module: dhis-test-integration
+            profile: integration-test
+            tests: RelationshipServiceTest,TrackedEntityServiceTest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Verify checkout and test
+        env:
+          TESTS: ${{ matrix.tests }}
+          MODULE: ${{ matrix.module }}
+          PROFILE: ${{ matrix.profile }}
+          MAVEN_OPTS: -Daether.connector.http.retryHandler.count=3
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          mvn -B -ntp -T 2C -f dhis-2/pom.xml -P"$PROFILE" -pl "$MODULE" -am -Dtest="$TESTS" -Dsurefire.failIfNoSpecifiedTests=false test
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          expected = set(os.environ["TESTS"].split(","))
+          counts = {}
+          for p in Path("dhis-2").rglob("target/surefire-reports/TEST-*.xml"):
+              root = ET.parse(p).getroot()
+              name = root.attrib.get("name", "").split(".")[-1]
+              if name in expected:
+                  counts[name] = counts.get(name, 0) + int(root.attrib.get("tests",0)) - int(root.attrib.get("skipped",0))
+          print(counts)
+          assert all(counts.get(x,0)>0 for x in expected), "Missing or skipped expected tests"
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: reports-${{ matrix.name }}
+          path: dhis-2/**/target/surefire-reports/TEST-*.xml
+          if-no-files-found: warn
+          retention-days: 7
+  models:
+    name: Independent kernel checks (not endpoint benchmarks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: java -Xms256m -Xmx512m research/GridMetadataScreen.java
+      - run: java -Xms256m -Xmx512m research/EventSelectionScreen.java
+      - run: docker pull postgres:16 && python3 research/PiCteScreen.py
