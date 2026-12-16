@@ -1,10 +1,17 @@
 name: DHIS2 Runtime Benchmark
 on:
   workflow_dispatch:
+    inputs:
+      scope:
+        description: Benchmark family
+        type: choice
+        options: [all, analytics, indicator, relationship]
+        default: all
 permissions:
   contents: read
 jobs:
   analytics:
+    if: inputs.scope == 'all' || inputs.scope == 'analytics'
     name: Analytics grid A/B (F2, F2b, combined)
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -51,6 +58,7 @@ jobs:
           name: grid-runtime-results
           path: benchmark-results/grid
   indicator:
+    if: inputs.scope == 'all' || inputs.scope == 'indicator'
     name: Program Indicator generated SQL A/B (F3)
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -90,6 +98,7 @@ jobs:
           name: pi-runtime-results
           path: benchmark-results/pi
   relationship:
+    if: inputs.scope == 'all' || inputs.scope == 'relationship'
     name: Tracker export service A/B (F1)
     runs-on: ubuntu-latest
     timeout-minutes: 45
