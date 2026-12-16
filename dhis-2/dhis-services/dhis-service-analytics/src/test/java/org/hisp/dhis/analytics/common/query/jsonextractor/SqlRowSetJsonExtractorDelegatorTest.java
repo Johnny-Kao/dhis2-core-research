@@ -155,6 +155,37 @@ class SqlRowSetJsonExtractorDelegatorTest {
   }
 
   @Test
+  void testSelectionMemoKeepsOffsetsAndDocumentsSeparate() {
+    var latest = dimension(DE_A_UID, 0);
+    var previous = dimension(DE_A_UID, -1);
+    var first = dimension(DE_A_UID, 1);
+    var missing = dimension(DE_A_UID, -2);
+    SqlRowSet rowSet = rowSet();
+    String firstDocument =
+        enrollmentWithEvents(
+            event("EvEnT000001", "2026-07-02T00:00:00", "older"),
+            event("EvEnT000002", "2026-07-03T00:00:00", "latest"));
+    String nextDocument = enrollments("new");
+    when(rowSet.getString("enrollments")).thenReturn(firstDocument);
+    var delegator =
+        new SqlRowSetJsonExtractorDelegator(
+            rowSet, List.of(latest, previous, first, missing));
+
+    assertEquals("latest", delegator.getObject(latest.getKey()));
+    assertEquals("older", delegator.getObject(previous.getKey()));
+    assertEquals("older", delegator.getObject(first.getKey()));
+    assertNull(delegator.getObject(missing.getKey()));
+    assertEquals(
+        Map.of("0", Map.of("valueStatus", ValueStatus.NOT_DEFINED.getValue())),
+        delegator.getRowContextItem(missing.getKey(), 0));
+
+    when(rowSet.getString("enrollments")).thenReturn(nextDocument);
+    assertEquals("new", delegator.getObject(latest.getKey()));
+    assertNull(delegator.getObject(previous.getKey()));
+    assertEquals("new", delegator.getObject(first.getKey()));
+  }
+
+  @Test
   void testStageScopedDataElementWithOffsetIsReadableByItsShortFormat() {
     String twoEvents =
         enrollmentWithEvents(
