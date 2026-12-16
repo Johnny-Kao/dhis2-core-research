@@ -1,0 +1,67 @@
+  @org.springframework.beans.factory.annotation.Autowired
+  private jakarta.persistence.EntityManager benchmarkEntityManager;
+
+  @org.springframework.beans.factory.annotation.Autowired
+  private org.hisp.dhis.tracker.export.trackedentity.TrackedEntityService benchmarkTrackedEntityService;
+
+  @Test
+  void benchmarkActualTrackedEntityExport() throws Exception {
+    injectAdminIntoSecurityContext();
+    var ids = new java.util.ArrayList<org.hisp.dhis.common.UID>();
+    var expected = new java.util.HashMap<org.hisp.dhis.common.UID,Set<String>>();
+    for(int i=0;i<1000;i++) {
+      TrackedEntity te = createTrackedEntity(orgUnitA, trackedEntityType);
+      te.setUid(String.format(java.util.Locale.ROOT,"B%010d",i));
+      manager.save(te);
+      ids.add(te.getUID());
+      if(i%2==0) {
+        Relationship r=relationship(te,teB);
+        r.getFrom().setRelationship(r);
+        r.getTo().setRelationship(r);
+        manager.update(r);
+        expected.put(te.getUID(),Set.of(r.getUid()));
+      } else expected.put(te.getUID(),Set.of());
+    }
+    benchmarkEntityManager.flush();
+    benchmarkEntityManager.clear();
+    injectSecurityContextUser(user);
+    var stats=benchmarkEntityManager.unwrap(org.hibernate.Session.class).getSessionFactory().getStatistics();
+    boolean enabled=stats.isStatisticsEnabled();
+    stats.setStatisticsEnabled(true);
+    try {
+      for(int size : new int[]{1,50,250,1000}) {
+        var requested=new java.util.HashSet<>(ids.subList(0,size));
+        var params=org.hisp.dhis.tracker.export.trackedentity.TrackedEntityOperationParams.builder()
+            .organisationUnits(orgUnitA)
+            .orgUnitMode(org.hisp.dhis.common.OrganisationUnitSelectionMode.SELECTED)
+            .trackedEntities(requested)
+            .fields(org.hisp.dhis.tracker.export.trackedentity.TrackedEntityFields.builder()
+                .includeRelationships(RelationshipFields.none()).build()).build();
+        double[] times=new double[5];
+        long[] statements=new long[5];
+        int relationships=0;
+        for(int i=0;i<7;i++) {
+          benchmarkEntityManager.clear();
+          stats.clear();
+          long start=System.nanoTime();
+          var items=benchmarkTrackedEntityService.findTrackedEntities(params);
+          double ms=(System.nanoTime()-start)/1e6;
+          long count=stats.getPrepareStatementCount();
+          org.junit.jupiter.api.Assertions.assertEquals(size,items.size());
+          relationships=0;
+          for(var te:items) {
+            var actual=te.getRelationshipItems().stream()
+                .map(ri->ri.getRelationship().getUid()).collect(java.util.stream.Collectors.toSet());
+            org.junit.jupiter.api.Assertions.assertEquals(expected.get(te.getUID()),actual);
+            relationships+=actual.size();
+          }
+          if(i>=2){times[i-2]=ms;statements[i-2]=count;}
+        }
+        java.util.Arrays.sort(times);
+        java.util.Arrays.sort(statements);
+        System.out.printf(java.util.Locale.ROOT,
+            "RUNTIME_RELATIONSHIP rows=%d relationships=%d median_ms=%.6f hibernate_prepared_statements=%d samples=%s%n",
+            size,relationships,times[2],statements[2],java.util.Arrays.toString(times));
+      }
+    } finally {stats.setStatisticsEnabled(enabled);}
+  }

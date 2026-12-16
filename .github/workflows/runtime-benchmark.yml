@@ -1,0 +1,133 @@
+name: DHIS2 Runtime Benchmark
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  analytics:
+    name: Analytics grid A/B (F2, F2b, combined)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Same-runner grid benchmarks
+        env:
+          MAVEN_OPTS: -Daether.connector.http.retryHandler.count=5 -Daether.connector.http.retryHandler.interval=10000
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/benchmark-results/grid"
+          for variant in baseline f2-grid f2b-selection f2-combined; do
+            git worktree add --detach "$RUNNER_TEMP/grid-$variant" "origin/gc/$variant"
+            path="$RUNNER_TEMP/grid-$variant"
+            cp research/TrackedEntityRuntimeBenchmarkTest.java "$path/dhis-2/dhis-services/dhis-service-analytics/src/test/java/org/hisp/dhis/analytics/common/"
+            git -C "$path" rev-parse HEAD
+            mvn -B -ntp -T 2C -f "$path/dhis-2/pom.xml" -Punit-test -pl dhis-services/dhis-service-analytics -am -Dtest=TrackedEntityRuntimeBenchmarkTest -Dsurefire.failIfNoSpecifiedTests=false test | tee "benchmark-results/grid/$variant.log"
+            git worktree remove --force "$path"
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          expected = {}
+          for p in sorted(Path("benchmark-results/grid").glob("*.log")):
+              matches = re.findall(r"RUNTIME_GRID rows=(\d+) cols=(\d+) events=(\d+) .*?checksum=([a-f0-9]{64})",p.read_text())
+              assert len(matches)==4,(p,matches)
+              for r,c,e,h in matches:
+                  key=(r,c,e)
+                  assert expected.setdefault(key,h)==h,(p,key)
+              print(p.name, "all checksums match")
+          assert len(expected)==4
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: grid-runtime-results
+          path: benchmark-results/grid
+  indicator:
+    name: Program Indicator generated SQL A/B (F3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Generate and execute actual CTE SQL
+        env:
+          MAVEN_OPTS: -Daether.connector.http.retryHandler.count=5 -Daether.connector.http.retryHandler.interval=10000
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/benchmark-results/pi"
+          mkdir -p "$out"
+          for variant in baseline f3; do
+            ref=baseline
+            if [ "$variant" = f3 ]; then ref=f3-pi; fi
+            path="$RUNNER_TEMP/pi-$variant"
+            git worktree add --detach "$path" "origin/gc/$ref"
+            cp research/ProgramIndicatorRuntimeBenchmarkTest.java "$path/dhis-2/dhis-services/dhis-service-analytics/src/test/java/org/hisp/dhis/analytics/event/data/programindicator/"
+            git -C "$path" rev-parse HEAD
+            mvn -B -ntp -T 2C -f "$path/dhis-2/pom.xml" -Punit-test -pl dhis-services/dhis-service-analytics -am -Dtest=ProgramIndicatorRuntimeBenchmarkTest -Dsurefire.failIfNoSpecifiedTests=false "-Dbenchmark.sql.dir=$out/$variant" test | tee "$out/$variant.log"
+            test -f "$out/$variant/pi-20.sql"
+            git worktree remove --force "$path"
+          done
+          docker pull postgres:16
+          python3 research/compare_runtime_pi.py "$out" | tee "$out/comparison.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pi-runtime-results
+          path: benchmark-results/pi
+  relationship:
+    name: Tracker export service A/B (F1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Same-runner integration benchmarks
+        env:
+          MAVEN_OPTS: -Daether.connector.http.retryHandler.count=5 -Daether.connector.http.retryHandler.interval=10000
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/benchmark-results/relationship"
+          mkdir -p "$out"
+          for variant in baseline f1-relationship; do
+            path="$RUNNER_TEMP/relationship-$variant"
+            git worktree add --detach "$path" "origin/gc/$variant"
+            python3 - "$path" <<'PY'
+          import pathlib,sys
+          p=pathlib.Path(sys.argv[1])/"dhis-2/dhis-test-integration/src/test/java/org/hisp/dhis/tracker/export/relationship/RelationshipServiceTest.java"
+          s=p.read_text()
+          marker="  @BeforeAll\n  void setUp()"
+          assert s.count(marker)==1
+          p.write_text(s.replace(marker,pathlib.Path("research/RelationshipExportBenchmark.fragment").read_text()+marker))
+          PY
+            git -C "$path" rev-parse HEAD
+            mvn -B -ntp -T 2C -f "$path/dhis-2/pom.xml" -Pintegration-test -pl dhis-test-integration -am '-Dtest=RelationshipServiceTest#benchmarkActualTrackedEntityExport' -Dsurefire.failIfNoSpecifiedTests=false test | tee "$out/$variant.log"
+            test "$(grep -c 'RUNTIME_RELATIONSHIP rows=' "$out/$variant.log")" -eq 4
+            git worktree remove --force "$path"
+          done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: relationship-runtime-results
+          path: benchmark-results/relationship
