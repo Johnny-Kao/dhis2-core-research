@@ -252,7 +252,14 @@ class RelationshipServiceTest extends PostgresIntegrationTestBase {
   @Test
   void batchRelationshipItemsMatchesIndividualLookupsWithAccessRestrictions() {
     Relationship accessible = relationship(teA, teB);
-    relationship(teA, inaccessibleTe, teToInaccessibleTeType);
+    Relationship inaccessible = relationship(teA, inaccessibleTe, teToInaccessibleTeType);
+    // Item-based lookups join through the owning relationshipitem.relationshipid.
+    // The general relationship-query fixture only populates the from/to side.
+    for (Relationship relationship : List.of(accessible, inaccessible)) {
+      relationship.getFrom().setRelationship(relationship);
+      relationship.getTo().setRelationship(relationship);
+      manager.update(relationship);
+    }
     Set<UID> uids = Set.of(teA.getUID(), teB.getUID(), inaccessibleTe.getUID());
     RelationshipFields fields = RelationshipFields.none();
 
