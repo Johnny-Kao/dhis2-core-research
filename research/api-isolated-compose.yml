@@ -1,0 +1,13 @@
+services:
+  db:
+    ports: !reset []
+  redis:
+    ports: !reset []
+  web:
+    ports: !reset []
+  s3:
+    ports: !reset []
+  test:
+    environment:
+      DHIS2_E2E_TEST_ARGS: "${RESEARCH_TEST_ARGS}"
+    command: ["sh", "-c", "./wait-for-it.sh web:8080 -t 1200 && mvn -B -ntp test $$DHIS2_E2E_TEST_ARGS $$DHIS2_E2E_TEST_USER_ARGS -Dinstance.url=http://web:8080/api -Dtest.cleanup=false -Drp.enable=false"]

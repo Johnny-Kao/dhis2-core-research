@@ -1,0 +1,137 @@
+name: Analytics contract and HTTP A/B gate
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        type: choice
+        options: [all, contracts, http]
+        default: all
+permissions:
+  contents: read
+env:
+  MAVEN_OPTS: -Daether.connector.http.retryHandler.count=5 -Daether.connector.http.retryHandler.interval=10000
+jobs:
+  contracts:
+    if: inputs.scope == 'all' || inputs.scope == 'contracts'
+    name: Analytics module regression (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: baseline
+            ref: e8689f5e90165ceaa3823f0cfa3d9ec6af062365
+          - variant: f2
+            ref: fdcade6482cbc9786acd937b93cff7b9649c20eb
+          - variant: f3
+            ref: cab907972754e7357bdfcbf433f047294f149989
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Run analytics module unit tests and reactor dependencies
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          mvn -B -ntp -T 2C -f dhis-2/pom.xml -Punit-test -pl dhis-services/dhis-service-analytics -am test
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          root = Path('dhis-2/dhis-services/dhis-service-analytics/target/surefire-reports')
+          counts = dict(tests=0, failures=0, errors=0, skipped=0)
+          for p in root.glob('TEST-*.xml'):
+              attrs = ET.parse(p).getroot().attrib
+              for key in counts:
+                  counts[key] += int(attrs.get(key, 0))
+          print('ANALYTICS_CONTRACT_TOTAL', counts)
+          assert counts['tests'] > counts['skipped']
+          assert counts['failures'] == counts['errors'] == 0
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: contracts-${{ matrix.variant }}
+          path: dhis-2/dhis-services/dhis-service-analytics/target/surefire-reports/TEST-*.xml
+  http:
+    if: inputs.scope == 'all' || inputs.scope == 'http'
+    name: Same-runner HTTP comparison and upstream API regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Restore official E2E fixture
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/sierra-leone
+          key: research-analytics-sierra-leone-2.39.6
+      - name: Download and verify fixture
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sierra-leone"
+          dump="$RUNNER_TEMP/sierra-leone/dhis2-db-sierra-leone.sql.gz"
+          if [ ! -s "$dump" ]; then
+            curl --fail --location --retry 4 --retry-delay 10 --output "$dump.part" https://databases.dhis2.org/sierra-leone/2.39.6/analytics_be/dhis2-db-sierra-leone.sql.gz
+            mv "$dump.part" "$dump"
+          fi
+          gzip -t "$dump"
+          mkdir -p "$GITHUB_WORKSPACE/api-results"
+          sha256sum "$dump" | tee "$GITHUB_WORKSPACE/api-results/fixture.sha256"
+      - name: Build real servers and test on fresh identical databases
+        run: |
+          set -euo pipefail
+          export DHIS2_E2E_TEST_DUMP_PATH="$RUNNER_TEMP/sierra-leone"
+          out="$GITHUB_WORKSPACE/api-results"
+          for variant in baseline f2 f3; do
+            case "$variant" in
+              baseline) ref=e8689f5e90165ceaa3823f0cfa3d9ec6af062365
+                tests='AnalyticsApiRuntimeBenchmarkTest,TrackedEntityQuery*Test,EnrollmentsQuery*Test,EnrollmentQueryTest,EventsQuery*Test,EventQueryTest' ;;
+              f2) ref=fdcade6482cbc9786acd937b93cff7b9649c20eb
+                tests='AnalyticsApiRuntimeBenchmarkTest#trackedEntityGrid,TrackedEntityQuery*Test' ;;
+              f3) ref=cab907972754e7357bdfcbf433f047294f149989
+                tests='AnalyticsApiRuntimeBenchmarkTest#programIndicatorQueries,EnrollmentsQuery*Test,EnrollmentQueryTest,EventsQuery*Test,EventQueryTest' ;;
+            esac
+            path="$RUNNER_TEMP/api-$variant"
+            git worktree add --detach "$path" "$ref"
+            git -C "$path" rev-parse HEAD | tee "$out/$variant.sha"
+            cp research/AnalyticsApiRuntimeBenchmarkTest.java "$path/dhis-2/dhis-test-e2e/src/test/java/org/hisp/dhis/analytics/"
+            export DHIS2_IMAGE="dhis2-research:$variant"
+            export RESEARCH_TEST_ARGS="-Panalytics -Dtest=$tests -Dsurefire.runOrder=alphabetical"
+            export COMPOSE_PROJECT_NAME="research-api-$variant"
+            mvn -B -ntp -T 2C -f "$path/dhis-2/pom.xml" -Pembedded -pl dhis-web-server -am -DskipTests -Dmaven.test.skip=true package | tee "$out/$variant-build.log"
+            mvn -B -ntp -f "$path/docker/image/pom.xml" antrun:run@prepare jib:dockerBuild "-Djib.to.image=$DHIS2_IMAGE"
+            (
+              cd "$path/dhis-2/dhis-test-e2e"
+              compose=(docker compose -f docker-compose.yml -f docker-compose.e2e.yml -f docker-compose.e2e-analytics.yml -f "$GITHUB_WORKSPACE/research/api-isolated-compose.yml")
+              cleanup() {
+                "${compose[@]}" logs --no-color web > "$out/$variant-server.log" 2>&1 || true
+                "${compose[@]}" down --volumes --remove-orphans || true
+              }
+              trap cleanup EXIT
+              "${compose[@]}" up -d db redis s3 web
+              "${compose[@]}" run --rm --build test | tee "$out/$variant-tests.log"
+            )
+            git worktree remove --force "$path"
+            docker image rm "$DHIS2_IMAGE"
+          done
+          python3 research/compare_api_gate.py "$out" | tee "$out/comparison.txt"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: analytics-api-gate
+          path: api-results
+          retention-days: 7
