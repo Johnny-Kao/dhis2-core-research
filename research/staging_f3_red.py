@@ -21,7 +21,7 @@ old_calls = [
     "builder.buildLeftJoinsForValueCtes(localCteContext, Set.of(referencedAlias))",
 ]
 new_calls = [
-    "builder.buildLeftJoinsForAllValueCtes(localCteContext)",
+    "builder.buildLeftJoinsForAllValueCtes(localCteContext);",
     "builder.buildLeftJoinsForAllValueCtes(localCteContext)",
 ]
 for old, new in zip(old_calls, new_calls):
