@@ -6,7 +6,7 @@ permissions:
 env:
   STAGING_REPO: Johnny-Kao/dhis2-core
   BASE_SHA: 716a10a773d8d90d30ce6561455b4010b43718b5
-  STAGING_SHA: 757b0b8abe208d1214ef232adf734254b724d430
+  STAGING_SHA: f6c70670adb511437803a236faf79f56431e2f73
   MAVEN_OPTS: -Daether.connector.http.retryHandler.count=5 -Daether.connector.http.retryHandler.interval=10000
 jobs:
   build:
