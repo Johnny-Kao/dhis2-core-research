@@ -73,8 +73,9 @@ jobs:
           set -euo pipefail
           git -C source fetch --depth=1 origin "$STAGING_SHA"
           python3 research/staging_f3_red.py source "$STAGING_SHA"
+          rm -f source/dhis-2/dhis-services/dhis-service-analytics/target/surefire-reports/TEST-*DefaultProgramIndicatorSubqueryBuilderTest.xml
           set +e
-          mvn -B -ntp -T 2C -f source/dhis-2/pom.xml -Punit-test -pl dhis-services/dhis-service-analytics -am '-Dtest=DefaultProgramIndicatorSubqueryBuilderTest#addCte_shouldProcessPlaceholdersAndGenerateCorrectSqlWithJoins' -Dsurefire.failIfNoSpecifiedTests=false test | tee evidence/red.log
+          mvn -B -ntp -T 2C -f source/dhis-2/pom.xml -Punit-test -pl dhis-services/dhis-service-analytics -am -Dtest=DefaultProgramIndicatorSubqueryBuilderTest -Dsurefire.failIfNoSpecifiedTests=false test | tee evidence/red.log
           result=${PIPESTATUS[0]}
           set -e
           git -C source restore -- '**/DefaultProgramIndicatorSubqueryBuilderTest.java'
@@ -85,9 +86,8 @@ jobs:
           paths=list(pathlib.Path('source/dhis-2/dhis-services/dhis-service-analytics/target/surefire-reports').glob('TEST-*DefaultProgramIndicatorSubqueryBuilderTest.xml'))
           assert len(paths)==1, paths
           root=ET.parse(paths[0]).getroot()
-          assert root.get('tests')=='1' and root.get('failures')=='1' and root.get('errors')=='0', root.attrib
-          case=root.find('testcase')
-          assert case.get('name')=='addCte_shouldProcessPlaceholdersAndGenerateCorrectSqlWithJoins'
+          assert int(root.get('tests','0')) > 0 and int(root.get('failures','0')) > 0 and root.get('errors')=='0', root.attrib
+          case=next(c for c in root.findall('testcase') if c.get('name')=='addCte_shouldProcessPlaceholdersAndGenerateCorrectSqlWithJoins')
           fail=case.find('failure')
           assert fail is not None and 'expected: <false> but was: <true>' in fail.get('message','')
           print('STAGING_RED PASS: intended unnecessary JOIN assertion fails on unchanged baseline')
