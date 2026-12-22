@@ -13,11 +13,19 @@ path = root / relative
 source = subprocess.check_output(
     ["git", "-C", str(root), "show", f"{revision}:{relative.as_posix()}"], text=True
 )
-# Adapt only the direct helper call to the baseline signature. The actual tested
-# addCte method and the new regression assertion are unchanged.
-old = """builder.buildLeftJoinsForAllValueCtes(
-            localCteContext, Set.of(varAlias, psdeAlias1, psdeAlias2, d2FuncAlias));"""
-assert source.count(old) == 1
-source = source.replace(old, "builder.buildLeftJoinsForAllValueCtes(localCteContext);")
+# Adapt direct helper tests to the one-argument baseline API. The addCte test
+# and its unrelated-join assertion remain unchanged.
+old_calls = [
+    """builder.buildLeftJoinsForValueCtes(
+            localCteContext, Set.of(varAlias, psdeAlias1, psdeAlias2, d2FuncAlias));""",
+    "builder.buildLeftJoinsForValueCtes(localCteContext, Set.of(referencedAlias))",
+]
+new_calls = [
+    "builder.buildLeftJoinsForAllValueCtes(localCteContext)",
+    "builder.buildLeftJoinsForAllValueCtes(localCteContext)",
+]
+for old, new in zip(old_calls, new_calls):
+    assert source.count(old) == 1
+    source = source.replace(old, new)
 assert 'assertFalse(mainPiSql.contains("left join " + unrelatedAlias + " "));' in source
 path.write_text(source)
